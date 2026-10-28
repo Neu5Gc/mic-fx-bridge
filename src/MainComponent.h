@@ -7,6 +7,12 @@
 #include "DebouncedSave.h"
 #include "PluginBrowser.h"
 #include "UiText.h"
+#include "EndpointCard.h"
+#include "FullPresetStore.h"
+#include "FxSlotRow.h"
+#include "OutputChannelSelector.h"
+#include "UiTheme.h"
+
 
 #include <array>
 #include <cstdint>
@@ -18,7 +24,8 @@ class MainComponent final : public juce::Component,
                             private juce::Timer
 {
 public:
-    MainComponent();
+    // Preview is used only by device-free UI validation; it never reads user settings.
+    explicit MainComponent(bool previewOnly = false);
     ~MainComponent() override;
 
     void paint(juce::Graphics& graphics) override;
@@ -26,20 +33,12 @@ public:
     [[nodiscard]] bool prepareToQuit();
 
 private:
-    class LevelMeter final : public juce::Component
-    {
-    public:
-        void setLevel(float newLevel);
-        void paint(juce::Graphics& graphics) override;
-
-    private:
-        float level = 0.0f;
-    };
-
+    friend struct MainComponentTestAccess;
     class PluginEditorWindow final : public juce::DocumentWindow
     {
     public:
         PluginEditorWindow(juce::AudioPluginInstance& plugin,
+                           juce::LookAndFeel& hostLookAndFeel,
                            std::function<void()> closeCallback);
         ~PluginEditorWindow() override;
         void closeButtonPressed() override;
@@ -48,46 +47,31 @@ private:
         std::function<void()> onClose;
     };
 
-    class FxSlotRow final : public juce::Component
-    {
-    public:
-        explicit FxSlotRow(int slotIndexToUse);
-
-        void paint(juce::Graphics& graphics) override;
-        void resized() override;
-        void update(const AudioEngine::PluginSlotSnapshot* snapshot,
-                    int pluginCount,
-                    bool controlsEnabled);
-
-        std::function<void(int)> onLoad;
-        std::function<void(int)> onEdit;
-        std::function<void(int)> onRemove;
-        std::function<void(int, int)> onMove;
-        std::function<void(int, bool)> onBypass;
-
-    private:
-        const int slotIndex;
-        juce::Label numberLabel;
-        juce::Label nameLabel;
-        juce::TextButton loadButton;
-        juce::ToggleButton bypassButton { "Bypass" };
-        juce::TextButton editorButton { mic_daw::uiText(u8"편집", "Edit") };
-        juce::TextButton moveUpButton { juce::CharPointer_UTF8("\xe2\x86\x91") };
-        juce::TextButton moveDownButton { juce::CharPointer_UTF8("\xe2\x86\x93") };
-        juce::TextButton removeButton { mic_daw::uiText(u8"삭제", "Remove") };
-        bool occupied = false;
-    };
+    using FxSlotRow = mic_daw::FxSlotRow;
 
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
     void timerCallback() override;
 
     void configureProperties();
+    void restorePresetAssociation();
     void configureControls();
-    void chooseSettingsFile(bool saving);
+    void applyTheme(mic_daw::UiTheme theme);
+    void savePreset(bool updating, bool emptyChains = false);
+    juce::Result createPreset(const juce::String& name, bool emptyChains, bool discardUnsaved = false);
+    juce::Result applyPresetSnapshot(mic_daw::SettingsSnapshot snapshot, const juce::String& name, bool createNew, bool discardUnsaved = false);
+    void confirmPresetLeave(const juce::String& action, std::function<void(bool)> proceed);
+    juce::Result saveSelectedPreset();
+    void presetSaved(const juce::String& name, std::uint64_t capturedRevision);
+    void showPresetActions();
+    void renamePreset();
+    void deletePreset();
+    void askToSavePresetBeforeQuit();
+    void refreshPresets(const juce::String& selected = {});
+    void loadPreset();
     void confirmSettingsLoad(const juce::File& file);
     void finishSettingsFileOperation();
     [[nodiscard]] juce::Result preserveSettingsBeforeLoad();
-    [[nodiscard]] juce::Result captureFullSettings(mic_daw::SettingsSnapshot& snapshot);
+    [[nodiscard]] juce::Result captureFullSettings(mic_daw::SettingsSnapshot& snapshot, bool capturePaused = false);
     [[nodiscard]] juce::Result writeCurrentSettings(const mic_daw::SettingsSnapshot& snapshot,
                                                    bool recovering = false);
     void settingsChanged();
@@ -110,6 +94,9 @@ private:
     void removePlugin(int slotIndex);
     void movePlugin(int slotIndex, int destinationIndex);
     void setPluginBypassed(int slotIndex, bool bypassed);
+    void setPluginActive(int slotIndex, bool active);
+    void renameSelectedChain();
+    void acceptChainEdit(const juce::Result& result);
     void showError(const juce::String& title, const juce::String& message);
 
     [[nodiscard]] static juce::Colour colourForState(AudioEngine::EndpointState state);
@@ -120,38 +107,39 @@ private:
     juce::ApplicationProperties appProperties;
     juce::PropertiesFile* settings = nullptr;
     juce::LookAndFeel_V4 lookAndFeel;
+    mic_daw::UiTheme currentTheme = mic_daw::UiTheme::dark;
+    juce::ComboBox themeBox;
+    juce::Label themeLabel { {}, "Theme" };
+    juce::ComboBox dspRateBox;
+    juce::Label dspRateLabel { {}, "DSP rate" };
+    int displayedDspRate = 0;
+    bool saveStatusFailed = false;
 
     juce::Label titleLabel;
     juce::ToggleButton bridgeToggle { mic_daw::uiText(u8"브리지 실행", "Run bridge") };
     juce::ToggleButton autoRecoverToggle { mic_daw::uiText(u8"자동 복구", "Auto-recover") };
     juce::TextButton retryButton { mic_daw::uiText(u8"오디오 다시 연결", "Reconnect audio") };
     juce::TextButton refreshButton { mic_daw::uiText(u8"장치 목록 갱신", "Refresh device list") };
-
-    juce::GroupComponent inputGroup { "input", mic_daw::uiText(u8"WASAPI 마이크 입력", "WASAPI microphone input") };
-    juce::Label inputDeviceLabel { {}, mic_daw::uiText(u8"입력 장치", "Device") };
-    juce::ComboBox inputDeviceBox;
-    juce::Label inputChannelLabel { {}, mic_daw::uiText(u8"채널", "Channel") };
-    juce::ComboBox inputChannelBox;
-    juce::Label inputStatusLabel;
-    juce::Label inputMeterLabel { {}, "IN" };
-    LevelMeter inputMeter;
-    juce::Label inputRmsLabel { {}, juce::String(u8"PK −∞ dBFS\nRMS −∞ dBFS") };
-
-    juce::GroupComponent outputGroup { "output", mic_daw::uiText(u8"가상 마이크 출력", "Virtual microphone output") };
-    juce::Label outputDeviceLabel { {}, mic_daw::uiText(u8"출력 장치", "Device") };
-    juce::ComboBox outputDeviceBox;
-    juce::Label outputStatusLabel;
-    juce::Label outputMeterLabel { {}, "OUT" };
-    LevelMeter outputMeter;
-    juce::Label outputRmsLabel { {}, juce::String(u8"PK −∞ dBFS\nRMS −∞ dBFS") };
+    juce::Component bodyContent;
+    juce::Viewport bodyViewport;
+    std::array<std::unique_ptr<mic_daw::EndpointCard>, 4> endpointCards;
+    juce::ComboBox presetBox;
+    juce::Label presetLabel { {}, "Preset" };
+    std::vector<mic_daw::FullPresetStore::Entry> presetEntries;
+    juce::String selectedPresetName;
+    bool presetModified = false;
 
     juce::GroupComponent pluginGroup { "plugin", mic_daw::uiText(u8"효과 체인", "Effects chain") };
     juce::TextButton browsePluginsButton { mic_daw::uiText(u8"VST 탐색", "Browse VSTs") };
-    juce::TextButton saveButton { mic_daw::uiText(u8"설정 저장…", "Save settings...") };
-    juce::TextButton loadButton { mic_daw::uiText(u8"설정 불러오기…", "Load settings...") };
+    juce::ComboBox chainBox;
+    juce::StringArray displayedChainIds, displayedChainNames;
+    juce::String renderedSelectedChain;
+    juce::TextButton addChainButton { "Add chain" }, duplicateChainButton { "Duplicate chain" },
+        renameChainButton { "Rename chain" }, removeChainButton { "Remove chain" };
+    juce::TextButton saveButton { "Save preset" };
+    juce::TextButton loadButton { "Preset actions..." };
     juce::Label saveStatusLabel;
     juce::Component rackContent;
-    juce::Viewport rackViewport;
     std::array<std::unique_ptr<FxSlotRow>, AudioEngine::kMaxPluginSlots> fxRows;
 
     juce::GroupComponent diagnosticsGroup { "diagnostics", mic_daw::uiText(u8"상태 및 로그", "Status and log") };
@@ -179,6 +167,11 @@ private:
     bool chooserBusy = false;
     bool settingsFileBusy = false;
     bool updatingControls = false;
+    bool presetQuitPromptOpen = false, presetQuitApproved = false;
+    std::unique_ptr<juce::AlertWindow> presetExitDialog;
+    std::function<void(const juce::MessageBoxOptions&, std::function<void(int)>)> presentPresetExitPrompt;
+    std::function<void()> requestApplicationQuit;
+    std::function<void(const juce::String&, const juce::String&)> presentError;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainComponent)
 };

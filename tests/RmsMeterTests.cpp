@@ -249,6 +249,41 @@ void testInvalidAndNonfiniteInput()
     expect(meter.level() == 0.0f, "zero active channels safely advance silence");
 }
 
+void testFusedPeak()
+{
+    mic_daw::RollingRmsMeter rmsOnly, fused;
+    std::array<float, 257> left {}, right {};
+    const float* channels[] {left.data(), right.data()};
+    expect(fused.processAndPeak(channels, 2, 257) == 0, "unprepared fused meter is safe");
+    rmsOnly.prepare(48000); fused.prepare(48000);
+    const auto before = allocations.load();
+    for (int block = 0; block < 1500; ++block)
+    {
+        for (std::size_t n = 0; n < left.size(); ++n)
+        {
+            left[n] = block > 1300 ? 0 : static_cast<float>(std::sin((block * 257 + n) * 0.01) * 1.25);
+            right[n] = block > 1300 ? 0 : -left[n] * 0.5f;
+        }
+        if (block < 1300) { left[0] = std::numeric_limits<float>::quiet_NaN(); right[1] = std::numeric_limits<float>::infinity(); }
+        channels[0] = block % 7 == 0 ? nullptr : left.data();
+        channels[1] = block % 11 == 0 ? nullptr : right.data();
+        const int count = block % 257 + 1;
+        float expectedPeak = 0;
+        for (const auto* channel : channels) if (channel)
+            for (int n = 0; n < count; ++n) if (std::isfinite(channel[n])) expectedPeak = std::max(expectedPeak, std::abs(channel[n]));
+        rmsOnly.process(channels, 2, count);
+        expect(fused.processAndPeak(channels, 2, count) == expectedPeak && fused.level() == rmsOnly.level(),
+            "Fused finite block peak and compensated rolling RMS match separate traversals");
+        if (block % 137 == 0) { rmsOnly.reset(); fused.reset(); }
+    }
+    expect(allocations.load() == before, "fused peak/RMS processing allocates nothing");
+    const auto level = fused.level();
+    expect(fused.processAndPeak(channels, 2, 0) == 0 && fused.level() == level,
+        "empty fused block does not advance history");
+    expect(fused.processAndPeak(nullptr, 2, 14400) == 0 && fused.level() == 0,
+        "inactive fused block decays to exact silence");
+}
+
 void testLongRunningSilenceAndNoAllocation()
 {
     mic_daw::RollingRmsMeter meter;
@@ -299,6 +334,7 @@ int main()
     testWindowDecayAndReset();
     testVariedBlocksAndRates();
     testInvalidAndNonfiniteInput();
+    testFusedPeak();
     testLongRunningSilenceAndNoAllocation();
     std::cout << "RMS meter: " << checks << " checks, " << failures << " failures\n";
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

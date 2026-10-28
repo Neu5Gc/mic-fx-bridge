@@ -40,8 +40,22 @@ public:
 
     void process(const float* const* channels, int numChannels, int numFrames) noexcept
     {
+        static_cast<void>(processBlock<false>(channels, numChannels, numFrames));
+    }
+
+    // Block peak shares the existing finite-sample reads and energy traversal.
+    // RMS-only callers compile out all peak work; histories/order are unchanged.
+    float processAndPeak(const float* const* channels, int numChannels, int numFrames) noexcept
+    {
+        return processBlock<true>(channels, numChannels, numFrames);
+    }
+
+private:
+    template<bool MeasurePeak>
+    float processBlock(const float* const* channels, int numChannels, int numFrames) noexcept
+    {
         if (numFrames <= 0 || energyHistory.empty())
-            return;
+            return 0.0f;
 
         int activeChannels = 0;
         if (channels != nullptr)
@@ -52,13 +66,14 @@ public:
         if (activeChannels == 0)
         {
             processSilence(numFrames);
-            return;
+            return 0.0f;
         }
 
         // Null pointers are inactive channels. A present, silent channel does
         // count in the mean, so mono duplicated to stereo keeps its RMS while
         // a real stereo signal with one silent side has 3.01 dB less energy.
         const auto channelScale = 1.0 / static_cast<double>(activeChannels);
+        float peak = 0.0f;
         for (int frame = 0; frame < numFrames; ++frame)
         {
             double energy = 0.0;
@@ -70,13 +85,19 @@ public:
                 const auto sample = static_cast<double>(channels[channel][frame]);
                 // Meter sanitisation only: never modify the audio buffers.
                 if (std::isfinite(sample))
+                {
                     energy += sample * sample;
+                    if constexpr (MeasurePeak)
+                        peak = std::max(peak, static_cast<float>(std::abs(sample)));
+                }
             }
 
             appendEnergy(energy * channelScale);
         }
+        return peak;
     }
 
+public:
     void processSilence(int numFrames) noexcept
     {
         if (numFrames <= 0 || energyHistory.empty())

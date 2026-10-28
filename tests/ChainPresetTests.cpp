@@ -61,14 +61,16 @@ void requireEqual(const mic_daw::ChainPreset& actual, const mic_daw::ChainPreset
         const auto& e = expected.slots[index];
         require(a.path == e.path && a.identifier == e.identifier
                     && a.formatName == e.formatName && a.stateBase64 == e.stateBase64
-                    && a.bypassed == e.bypassed,
-                "Exact ordered metadata, bypass and binary state");
+                    && a.bypassed == e.bypassed && a.active == e.active,
+                "Exact ordered metadata, activation, bypass and binary state");
     }
 }
 
 void testRoundtripAndAtomicWrite(Fixture& fixture)
 {
     auto original = chain(8);
+    original.slots[0].active = false;
+    original.slots[1].active = false;
     original.slots[0].path = mic_daw::uiText(u8"C:\\효과\\테스트 & EQ.vst3",
                                            "C:\\Effects\\Test & EQ.vst3");
     const auto file = fixture.file("roundtrip.micfxchain");
@@ -169,6 +171,47 @@ void testLegacyImport(Fixture& fixture)
     require(mic_daw::ChainPresetCodec::read(file, restored).failed(), "Reject duplicate legacy fields");
 }
 
+void testActivationCompatibility(Fixture& fixture)
+{
+    auto original = chain(2);
+    const auto file = fixture.file("activation.micfxchain");
+    require(mic_daw::ChainPresetCodec::write(file, original).wasOk(), "Seed activation fixture");
+    auto xml = juce::parseXML(file);
+    for (auto* entry : xml->getChildIterator())
+        entry->removeAttribute("active");
+    require(xml->writeTo(file), "Write pre-activation chain");
+    mic_daw::ChainPreset restored;
+    require(mic_daw::ChainPresetCodec::read(file, restored).wasOk(), "Read pre-activation chain");
+    requireEqual(restored, original);
+    for (const auto* value : { "", "2", "TRUE", "garbage" })
+    {
+        xml->getFirstChildElement()->setAttribute("active", value);
+        require(xml->writeTo(file), "Write invalid activation flag");
+        require(mic_daw::ChainPresetCodec::read(file, restored).failed(), "Strict activation boolean");
+        requireEqual(restored, original);
+    }
+    juce::XmlElement legacy("PROPERTIES");
+    const auto put = [&](const juce::String& name, const juce::String& value)
+    {
+        auto* entry = legacy.createNewChildElement("VALUE");
+        entry->setAttribute("name", name);
+        entry->setAttribute("val", value);
+    };
+    const auto& source = original.slots[0];
+    put("pluginPath", source.path);
+    put("pluginIdentifier", source.identifier);
+    put("pluginState", source.stateBase64);
+    put("pluginBypassed", "1");
+    put("pluginActive", "false");
+    require(legacy.writeTo(file), "Write legacy singleton activation");
+    require(mic_daw::ChainPresetCodec::read(file, restored).wasOk()
+        && restored.slots.size() == 1 && !restored.slots[0].active && restored.slots[0].bypassed,
+        "Legacy activation and bypass remain independent");
+    legacy.getChildElement(4)->setAttribute("val", "bad");
+    require(legacy.writeTo(file) && mic_daw::ChainPresetCodec::read(file, restored).failed(),
+            "Malformed legacy activation rejected");
+}
+
 struct FakeSlot
 {
     static inline int alive = 0;
@@ -241,6 +284,7 @@ int main()
         testRoundtripAndAtomicWrite(fixture);
         testMalformedPreservesDestination(fixture);
         testLegacyImport(fixture);
+        testActivationCompatibility(fixture);
         testTransactionalStaging();
         require(FakeSlot::alive == 0, "All fake runtimes released");
         std::cout << "ChainPresetTests: " << checks << " checks passed\n";

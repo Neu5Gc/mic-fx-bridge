@@ -1,3 +1,4 @@
+void testFullPresetStore();
 #include "SettingsSnapshot.h"
 
 #include <iostream>
@@ -55,6 +56,7 @@ mic_daw::SettingsSnapshot settings()
         p.set(prefix + "Identifier", "synthetic-effect-" + juce::String(i));
         p.set(prefix + "Format", "VST3");
         p.set(prefix + "Bypassed", i == 1 ? "1" : "0");
+        p.set(prefix + "Active", i == 1 ? "0" : "1");
         const unsigned char state[] { 0, 127, 255, static_cast<unsigned char>(i) };
         p.set(prefix + "State", juce::MemoryBlock(state, sizeof(state)).toBase64Encoding());
     }
@@ -74,8 +76,9 @@ void testRoundtrip(Fixture& fixture)
     require(decoded.inputDevice == source.properties["inputDevice"]
         && decoded.outputDevice == "Virtual output" && decoded.inputChannelMode == 1
         && decoded.bridgeEnabled && !decoded.autoRecover, "Device, channel and run preferences");
-    require(decoded.chain.slots.size() == 2 && decoded.chain.slots[1].bypassed,
-            "Rack order and bypass retained");
+    require(decoded.chain.slots.size() == 2 && decoded.chain.slots[1].bypassed
+        && decoded.chain.slots[0].active && !decoded.chain.slots[1].active,
+            "Rack order, independent activation and bypass retained");
     juce::PropertySet properties;
     properties.setValue("obsoletePreference", "remove me");
     require(mic_daw::SettingsSnapshotCodec::applyToProperties(restored, properties).wasOk(),
@@ -107,6 +110,27 @@ void testRoundtrip(Fixture& fixture)
         "Nested PropertiesFile values remain compatible");
 }
 
+void testDspRatePreferences()
+{
+    auto snapshot = settings();
+    mic_daw::DecodedSettingsSnapshot decoded;
+    require(mic_daw::SettingsSnapshotCodec::decode(snapshot, decoded).wasOk() && decoded.dspSampleRate == 48000,
+        "Older snapshots default to independent 48 kHz DSP");
+    for (int rate : mic_daw::dspSampleRates)
+    {
+        snapshot.properties.set("dspSampleRate", juce::String(rate));
+        require(mic_daw::SettingsSnapshotCodec::decode(snapshot, decoded).wasOk() && decoded.dspSampleRate == rate,
+            "Every supported global DSP rate roundtrips");
+    }
+    for (const auto* bad : {"", "0", "48000.0", "048000", "22050", "384000", "-48000", "NaN"})
+    {
+        snapshot.properties.set("dspSampleRate", bad);
+        decoded.dspSampleRate = 96000;
+        require(mic_daw::SettingsSnapshotCodec::decode(snapshot, decoded).failed() && decoded.dspSampleRate == 96000,
+            "Malformed DSP rate fails without replacing destination state");
+    }
+}
+
 void testRejectedData(Fixture& fixture)
 {
     const auto valid = settings();
@@ -129,7 +153,7 @@ void testRejectedData(Fixture& fixture)
     reject(candidate);
     candidate.properties.set("InputDevice", "Wrong case");
     reject(candidate);
-    for (const auto* key : { "bridgeEnabled", "autoRecover", "inputChannelMode" })
+    for (const auto* key : { "bridgeEnabled", "autoRecover", "inputChannelMode", "pluginSlot0Active" })
     {
         candidate = valid;
         candidate.properties.set(key, "garbage");
@@ -207,6 +231,9 @@ void testFullTransaction()
                 require(decoded.inputDevice == source.properties["inputDevice"]
                     && decoded.inputChannelMode == 1 && decoded.bridgeEnabled && !decoded.autoRecover,
                     "Publish receives complete configuration");
+                require(decoded.chain.slots[0].active && !decoded.chain.slots[1].active
+                    && decoded.chain.slots[1].bypassed,
+                    "Entire activation and bypass configuration survives staging");
                 live = candidate;
             });
     };
@@ -232,6 +259,11 @@ void testFullTransaction()
     require(apply(invalid).failed() && live.properties == original.properties
         && prepareCalls == 0 && writeCalls == 1 && publications == 0,
         "Malformed state stops before factories and publication");
+    invalid = source;
+    invalid.properties.set("pluginSlot1Active", "bad");
+    require(apply(invalid).failed() && live.properties == original.properties
+        && prepareCalls == 0 && writeCalls == 1 && publications == 0,
+        "Malformed activation stops before factories, disk write and publication");
     require(apply(source).wasOk() && live.properties == source.properties
         && writeCalls == 2 && publications == 1, "Complete snapshot publishes exactly once after durable write");
 }
@@ -278,17 +310,126 @@ void testRetiredSettings(Fixture& fixture)
     }
 }
 
+void testActivationDefaults()
+{
+    auto legacy = settings();
+    legacy.properties.remove("pluginSlot0Active");
+    legacy.properties.remove("pluginSlot1Active");
+    mic_daw::DecodedSettingsSnapshot decoded;
+    require(mic_daw::SettingsSnapshotCodec::decode(legacy, decoded).wasOk()
+        && decoded.chain.slots[0].active && decoded.chain.slots[1].active
+        && decoded.chain.slots[1].bypassed, "Old settings default active without changing bypass");
+    for (const auto* value : { "", "2", "TRUE", "garbage" })
+    {
+        legacy.properties.set("pluginSlot0Active", value);
+        require(mic_daw::SettingsSnapshotCodec::decode(legacy, decoded).failed()
+            && decoded.chain.slots[0].active && decoded.chain.slots[1].active,
+            "Malformed optional activation flag preserves decoded destination");
+    }
+}
+
+void testLatencyPreferences(Fixture& fixture)
+{
+    auto snapshot = settings();
+    mic_daw::DecodedSettingsSnapshot decoded;
+    require(mic_daw::SettingsSnapshotCodec::decode(snapshot, decoded).wasOk()
+        && decoded.inputBackend == "wasapi" && decoded.outputBackend == "wasapi"
+        && decoded.inputBufferSize == 0 && decoded.outputBufferSize == 0
+        && decoded.fifoTargetMs == 60 && decoded.outputChannelSelection == 0,
+        "Legacy settings retain their audio defaults and automatic output channels");
+    require(!decoded.secondaryOutputEnabled && decoded.secondaryOutputDevice.isEmpty()
+        && decoded.secondaryOutputBackend == "wasapi-low-latency" && decoded.secondaryOutputBufferSize == 0
+        && decoded.secondaryOutputChannelSelection == 0 && decoded.secondaryOutputFifoMs == 20,
+        "Legacy settings never enable or automatically assign a second output");
+    require(decoded.mainOutputEnabled, "Legacy settings retain main output On");
+    snapshot.properties.set("inputBackend", "asio");
+    snapshot.properties.set("outputBackend", "wasapi-low-latency");
+    snapshot.properties.set("inputBufferSize", "128");
+    snapshot.properties.set("outputBufferSize", "480");
+    snapshot.properties.set("fifoTargetMs", "15");
+    snapshot.properties.set("outputChannelSelection", "259");
+    snapshot.properties.set("secondaryOutputEnabled", "1");
+    snapshot.properties.set("mainOutputEnabled", "0");
+    snapshot.properties.set("secondaryOutputDevice", "Test cable");
+    snapshot.properties.set("secondaryOutputBackend", "wasapi");
+    snapshot.properties.set("secondaryOutputBufferSize", "256");
+    snapshot.properties.set("secondaryOutputChannelSelection", "2");
+    snapshot.properties.set("secondaryOutputFifoMs", "30");
+    const auto file = fixture.file("latency.settings");
+    require(mic_daw::SettingsSnapshotCodec::write(file, snapshot).wasOk(), "Save audio preferences");
+    mic_daw::SettingsSnapshot restored;
+    require(mic_daw::SettingsSnapshotCodec::read(file, restored).wasOk()
+        && mic_daw::SettingsSnapshotCodec::decode(restored, decoded).wasOk()
+        && decoded.inputBackend == "asio" && decoded.outputBackend == "wasapi-low-latency"
+        && decoded.inputBufferSize == 0 && decoded.outputBufferSize == 480
+        && decoded.fifoTargetMs == 15 && decoded.outputChannelSelection == 259,
+        "Portable preferences retain output pair and WASAPI but ignore saved ASIO buffer requests");
+    require(decoded.secondaryOutputEnabled && decoded.secondaryOutputDevice == "Test cable"
+        && decoded.secondaryOutputBackend == "wasapi" && decoded.secondaryOutputBufferSize == 256
+        && decoded.secondaryOutputChannelSelection == 2 && decoded.secondaryOutputFifoMs == 30,
+        "Portable full settings restore independent second-output preferences exactly");
+    require(!decoded.mainOutputEnabled && decoded.secondaryOutputEnabled,
+        "Portable full settings retain main Off independently from second On");
+    const auto bytes = file.loadFileAsString();
+    const auto reject = [&](const char* key, const char* value)
+    {
+        auto invalid = snapshot;
+        invalid.properties.set(key, value);
+        decoded.fifoTargetMs = 123;
+        require(mic_daw::SettingsSnapshotCodec::decode(invalid, decoded).failed()
+            && decoded.fifoTargetMs == 123, "Invalid audio preferences leave decoded destination intact");
+        require(mic_daw::SettingsSnapshotCodec::write(file, invalid).failed()
+            && file.loadFileAsString() == bytes, "Invalid audio preferences preserve saved bytes");
+    };
+    for (const auto* value : { "", "ASIO", "unknown" })
+        reject("inputBackend", value);
+    reject("outputBackend", "exclusive");
+    for (const auto* value : { "asio", "exclusive", "", "WASAPI" }) reject("secondaryOutputBackend", value);
+    for (const auto* value : { "true", "2", "", "01" }) reject("secondaryOutputEnabled", value);
+    for (const auto* value : { "true", "2", "", "01" }) reject("mainOutputEnabled", value);
+    for (const auto* value : { "-1", "512", "1.0", "0259", "" }) reject("secondaryOutputChannelSelection", value);
+    for (const auto* value : { "4", "201", "NaN", "020" }) reject("secondaryOutputFifoMs", value);
+    for (const auto* value : { "-1", "32769", "1.0", "000128" }) reject("secondaryOutputBufferSize", value);
+    for (const auto* value : { "-1", "1.0", "32769", "000128", "2147483647" })
+        reject("inputBufferSize", value);
+    reject("outputBufferSize", "bad");
+    for (const auto* value : { "-1", "512", "1.0", "0259", "", "2147483647" })
+        reject("outputChannelSelection", value);
+    for (const auto* value : { "0", "1", "256", "257", "511" })
+    {
+        auto boundary = snapshot;
+        boundary.properties.set("outputChannelSelection", value);
+        require(mic_daw::SettingsSnapshotCodec::decode(boundary, decoded).wasOk()
+            && decoded.outputChannelSelection == juce::String(value).getIntValue(),
+            "All valid automatic, mono and stereo selection boundaries decode exactly");
+    }
+    for (const auto* value : { "0", "4", "201", "NaN", "060" })
+        reject("fifoTargetMs", value);
+    snapshot.properties.set("outputBackend", "asio");
+    snapshot.properties.set("outputDevice", snapshot.properties["inputDevice"]);
+    require(mic_daw::SettingsSnapshotCodec::decode(snapshot, decoded).wasOk()
+        && decoded.inputBufferSize == 0 && decoded.outputBufferSize == 0,
+            "Old conflicting ASIO requests are both retired in favor of the driver");
+    snapshot.properties.set("outputBufferSize", "0");
+    require(mic_daw::SettingsSnapshotCodec::validate(snapshot).wasOk(),
+            "Legacy duplex explicit/auto preferences remain importable");
+}
+
 } // namespace
 
 int main()
 {
     try
     {
+        testFullPresetStore();
         Fixture fixture;
         testRoundtrip(fixture);
+        testDspRatePreferences();
         testRejectedData(fixture);
         testFullTransaction();
         testRetiredSettings(fixture);
+        testLatencyPreferences(fixture);
+        testActivationDefaults();
         std::cout << "SettingsSnapshotTests: " << checks << " checks passed\n";
         return 0;
     }

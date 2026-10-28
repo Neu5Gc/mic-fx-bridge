@@ -3,6 +3,7 @@ param(
     [string] $Version = '',
     [string] $BuildDirectory = '',
     [string] $OutputDirectory = '',
+    [string] $CorrespondingSourceArchive = '',
     [switch] $LocalCandidate
 )
 
@@ -35,6 +36,17 @@ if (-not $releaseVersionMatch.Success) {
 $releaseCoreVersion = $releaseVersionMatch.Groups['core'].Value
 if ($releaseCoreVersion -ne $projectVersion) {
     throw "Release core version $releaseCoreVersion does not match project version $projectVersion."
+}
+if ([version] $projectVersion -ge [version] '0.6.8' -and
+    [string]::IsNullOrWhiteSpace($CorrespondingSourceArchive)) {
+    throw 'A verified application source ZIP is required for releases starting with 0.6.8. Pass -CorrespondingSourceArchive.'
+}
+if (-not [string]::IsNullOrWhiteSpace($CorrespondingSourceArchive)) {
+    $CorrespondingSourceArchive = (Resolve-Path -LiteralPath $CorrespondingSourceArchive).Path
+    if (-not (Test-Path -LiteralPath $CorrespondingSourceArchive -PathType Leaf) -or
+        [IO.Path]::GetExtension($CorrespondingSourceArchive) -ine '.zip') {
+        throw 'CorrespondingSourceArchive must be an existing ZIP file.'
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -107,6 +119,7 @@ if ([string]::IsNullOrWhiteSpace($juceSource)) {
 
 $thirdPartyLicenses = @(
     @{ Source = 'LICENSE.md'; Destination = 'JUCE-LICENSE.md' },
+    @{ Source = 'modules\juce_audio_devices\native\asio\LICENSE.txt'; Destination = 'ASIO-SDK-LICENSE.txt' },
     @{ Source = 'modules\juce_audio_processors_headless\format_types\VST3_SDK\LICENSE.txt'; Destination = 'VST3-SDK-LICENSE.txt' },
     @{ Source = 'modules\juce_audio_formats\codecs\flac\Flac Licence.txt'; Destination = 'FLAC-LICENSE.txt' },
     @{ Source = 'modules\juce_audio_formats\codecs\oggvorbis\Ogg Vorbis Licence.txt'; Destination = 'OGG-VORBIS-LICENSE.txt' },
@@ -217,6 +230,22 @@ try {
 
         Copy-Item -LiteralPath $projectLicense -Destination $editionStage
 
+        if (-not [string]::IsNullOrWhiteSpace($CorrespondingSourceArchive)) {
+            $sourceStage = Join-Path $editionStage 'source'
+            New-Item -ItemType Directory -Path $sourceStage | Out-Null
+            Copy-Item -LiteralPath $CorrespondingSourceArchive `
+                -Destination (Join-Path $sourceStage 'application-source.zip')
+        }
+
+        if ([version] $projectVersion -ge [version] '0.4.11') {
+            Copy-Item -LiteralPath (Join-Path $projectRoot 'SOURCE.md') -Destination $editionStage
+            $copyleftStage = Join-Path $editionStage 'licenses'
+            New-Item -ItemType Directory -Path $copyleftStage | Out-Null
+            foreach ($name in @('GPL-3.0.txt', 'AGPL-3.0.txt')) {
+                Copy-Item -LiteralPath (Join-Path $projectRoot "licenses/$name") -Destination $copyleftStage
+            }
+        }
+
         foreach ($notice in $thirdPartyLicenses) {
             Copy-Item -LiteralPath (Join-Path $juceSource $notice.Source) `
                 -Destination (Join-Path $licenceStage $notice.Destination)
@@ -250,7 +279,9 @@ try {
             -ArchivePath $stagedArchivePath `
             -ExpectedExecutable $builtExe `
             -Language $language `
-            -Version $Version
+            -Version $Version `
+            -ExpectedCorrespondingSourceArchive $CorrespondingSourceArchive `
+            -BuildManifestPath $manifestPath
 
         $stagedSidecarPath = $stagedArchivePath + '.sha256'
         $sidecarPath = $archivePath + '.sha256'

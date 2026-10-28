@@ -8,6 +8,21 @@
 
 namespace mic_daw
 {
+// Explicit preset operations may briefly interrupt processing. Drain first and
+// resume on every return/exception; background autosave must not use this path.
+template <typename Pause, typename Capture, typename Resume>
+[[nodiscard]] juce::Result captureWithPausedProcessing(Pause&& pause, Capture&& capture, Resume&& resume)
+{
+    pause();
+    struct Restore
+    {
+        Resume& callback;
+        ~Restore() { callback(); }
+    } restore { resume };
+    try { return capture(); }
+    catch (...) { return juce::Result::fail("Could not capture preset settings; current processing has been retained."); }
+}
+
 // Keep this operation separate from the rack/device code so its failure paths
 // can be exercised with a fake plugin, without opening an audio device. Plugin
 // must provide getCallbackLock() and getStateInformation(juce::MemoryBlock&).

@@ -60,8 +60,14 @@ private:
             setUsingNativeTitleBar(true);
             setContentOwned(new MainComponent(), true);
             setResizable(true, true);
-            setResizeLimits(760, 760, 1400, 1100);
-            centreWithSize(getWidth(), getHeight());
+            setResizeLimits(1000, 680, 1600, 1400);
+            // The console keeps its card geometry and scrolls inside the window.
+            // Do not centre a tall default window partly outside a smaller display.
+            if (const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+                centreWithSize(juce::jmin(getWidth(), display->userArea.getWidth() - 40),
+                               juce::jmin(getHeight(), display->userArea.getHeight() - 60));
+            else
+                centreWithSize(getWidth(), getHeight());
             setVisible(true);
         }
 

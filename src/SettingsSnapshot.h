@@ -2,6 +2,8 @@
 
 #include "ChainPreset.h"
 #include "LegacySettings.h"
+#include "AudioPreferences.h"
+#include "RoutingGraph.h"
 
 namespace mic_daw
 {
@@ -12,14 +14,16 @@ struct SettingsSnapshot
     juce::StringPairArray properties { false };
 };
 
-struct DecodedSettingsSnapshot
+struct DecodedSettingsSnapshot : AudioPreferences
 {
     juce::String inputDevice;
     juce::String outputDevice;
     int inputChannelMode = 0;
+    float inputGainDb = 0.0f;
     bool bridgeEnabled = true;
     bool autoRecover = true;
     ChainPreset chain;
+    RoutingGraph graph;
 };
 
 class SettingsSnapshotCodec final
@@ -52,12 +56,20 @@ public:
             return invalid();
         candidate.inputDevice = values["inputDevice"];
         candidate.outputDevice = values["outputDevice"];
+        if (values.containsKey("inputGainDb") && !parseEndpointGain(values["inputGainDb"], candidate.inputGainDb)) return invalid();
         if (candidate.inputDevice.length() > 32767 || candidate.outputDevice.length() > 32767)
+            return invalid();
+
+        if (!decodeAudioPreferences(values, candidate))
             return invalid();
 
         int count = 0;
         const auto rack = values.containsKey("pluginRackCount");
-        if (rack)
+        if (values["pluginRackVersion"] == "2")
+        {
+            if (!values.containsKey("routingGraph") || values["pluginRackCount"] != "16") return invalid();
+        }
+        else if (rack)
         {
             if (values["pluginRackVersion"] != "1"
                 || !parseInt(values["pluginRackCount"], ChainPresetCodec::maxSlots, count))
@@ -74,7 +86,7 @@ public:
                 continue;
             bool known = false;
             for (int index = 0; index < count && rack; ++index)
-                for (const auto* suffix : { "Path", "Identifier", "Format", "State", "Bypassed" })
+                for (const auto* suffix : { "Path", "Identifier", "Format", "State", "Bypassed", "Active" })
                     known = known || name == "pluginSlot" + juce::String(index) + suffix;
             if (!known)
                 return invalid();
@@ -89,11 +101,31 @@ public:
             slot.stateBase64 = values[prefix + "State"];
             if (!parseBool(values[prefix + "Bypassed"], slot.bypassed))
                 return invalid();
+            if (values.containsKey(prefix + "Active")
+                && !parseBool(values[prefix + "Active"], slot.active))
+                return invalid();
             candidate.chain.slots.push_back(std::move(slot));
         }
         const auto checked = ChainPresetCodec::validate(candidate.chain);
         if (checked.failed())
             return checked;
+        if (values.containsKey("routingGraph"))
+        {
+            const auto routing = decodeRoutingGraph(values["routingGraph"], candidate.graph);
+            if (routing.failed()) return routing;
+        }
+        else
+        {
+            candidate.graph.chains.push_back({ "chain-1", "Chain 1", candidate.chain });
+            auto& first = candidate.graph.routes[0];
+            first = { candidate.outputBackend, candidate.outputDevice, "chain-1", candidate.outputChannelSelection,
+                candidate.outputBufferSize, candidate.fifoTargetMs, candidate.mainOutputEnabled };
+            candidate.graph.routes[1] = { candidate.secondaryOutputBackend, candidate.secondaryOutputDevice, "chain-1",
+                candidate.secondaryOutputChannelSelection, candidate.secondaryOutputBufferSize,
+                candidate.secondaryOutputFifoMs, candidate.secondaryOutputEnabled };
+        }
+        const auto graphChecked = validateRoutingGraph(candidate.graph);
+        if (graphChecked.failed()) return graphChecked;
         destination = std::move(candidate);
         return juce::Result::ok();
     }
@@ -270,6 +302,33 @@ template <typename RuntimeSlot, typename SlotFactory, typename BeforeCommit, typ
         return juce::Result::fail(mic_daw::uiText("Settings preparation failed; the current settings are retained."));
     }
     publish(decoded, slots);
+    return juce::Result::ok();
+}
+// Transaction used by the live multi-chain engine and injected failure tests.
+// No graph is published before all chains and the durable write succeed.
+template <typename ChainRuntime, typename Factory, typename BeforeCommit, typename Publish>
+juce::Result stageRoutingSettings(const SettingsSnapshot& snapshot, Factory&& factory,
+    BeforeCommit&& beforeCommit, Publish&& publish)
+{
+    DecodedSettingsSnapshot decoded;
+    std::vector<std::unique_ptr<ChainRuntime>> chains;
+    try
+    {
+        auto result = SettingsSnapshotCodec::decode(snapshot, decoded);
+        if (result.failed()) return result;
+        for (const auto& source : decoded.graph.chains)
+        {
+            std::unique_ptr<ChainRuntime> chain;
+            result = factory(source, chain);
+            if (result.failed()) return result;
+            if (!chain) return juce::Result::fail("A chain could not be prepared.");
+            chains.push_back(std::move(chain));
+        }
+        result = beforeCommit();
+        if (result.failed()) return result;
+    }
+    catch (...) { return juce::Result::fail("Routing settings preparation failed; current graph retained."); }
+    publish(decoded, chains);
     return juce::Result::ok();
 }
 } // namespace mic_daw

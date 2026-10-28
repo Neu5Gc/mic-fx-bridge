@@ -18,6 +18,7 @@ struct ChainPreset
         juce::String formatName = "VST3";
         juce::String stateBase64;
         bool bypassed = false;
+        bool active = true;
     };
 
     std::vector<Slot> slots;
@@ -126,6 +127,7 @@ public:
             entry->setAttribute("identifier", slot.identifier);
             entry->setAttribute("format", slot.formatName);
             entry->setAttribute("bypassed", slot.bypassed ? "1" : "0");
+            entry->setAttribute("active", slot.active ? "1" : "0");
             entry->setAttribute("state", slot.stateBase64);
         }
         const auto text = xml.toString();
@@ -195,6 +197,9 @@ private:
             slot.stateBase64 = entry->getStringAttribute("state");
             if (!parseBypass(entry->getStringAttribute("bypassed"), slot.bypassed))
                 return invalid();
+            if (entry->hasAttribute("active")
+                && !parseBypass(entry->getStringAttribute("active"), slot.active))
+                return invalid();
             candidate.slots.push_back(std::move(slot));
         }
         return juce::Result::ok();
@@ -233,7 +238,7 @@ private:
                 continue;
             bool known = false;
             for (int index = 0; index < count && rack; ++index)
-                for (const auto* suffix : { "Path", "Identifier", "Format", "State", "Bypassed" })
+                for (const auto* suffix : { "Path", "Identifier", "Format", "State", "Bypassed", "Active" })
                     known = known || name == "pluginSlot" + juce::String(index) + suffix;
             if (!known)
                 return invalid();
@@ -247,6 +252,9 @@ private:
             slot.formatName = rack ? values.getValue(prefix + "Format", {}) : juce::String("VST3");
             slot.stateBase64 = values.getValue(prefix + "State", {});
             if (!parseBypass(values.getValue(prefix + "Bypassed", {}), slot.bypassed))
+                return invalid();
+            if (values.containsKey(prefix + "Active")
+                && !parseBypass(values.getValue(prefix + "Active", {}), slot.active))
                 return invalid();
             candidate.slots.push_back(std::move(slot));
         }
@@ -262,7 +270,7 @@ private:
             const auto& a = left.slots[i];
             const auto& b = right.slots[i];
             if (a.path != b.path || a.identifier != b.identifier || a.formatName != b.formatName
-                || a.stateBase64 != b.stateBase64 || a.bypassed != b.bypassed)
+                || a.stateBase64 != b.stateBase64 || a.bypassed != b.bypassed || a.active != b.active)
                 return false;
         }
         return true;

@@ -1,28 +1,24 @@
 #pragma once
-
 #include <JuceHeader.h>
-
 #include "RecoveryState.h"
 #include "RmsMeter.h"
 #include "PeakAccumulator.h"
-#include "ChainPreset.h"
 #include "SettingsSnapshot.h"
-#include "LegacySettings.h"
-
+#include "LatencyObservation.h"
+#include "ProcessingTiming.h"
+#include "PluginActivation.h"
+#include "SecondaryOutputTransport.h"
+#include "RoutingRender.h"
 #include <array>
 #include <atomic>
-#include <cstdint>
 #include <memory>
 #include <functional>
 #include <vector>
 
-class AudioEngine final : public juce::ChangeBroadcaster,
-                          private juce::Timer,
-                          private juce::ChangeListener
+class AudioEngine final : public juce::ChangeBroadcaster, private juce::Timer
 {
 public:
-    static constexpr int kMaxPluginSlots = 8;
-
+    static constexpr int kMaxPluginSlots = 8, kMaxChains = 2, kMaxOutputRoutes = mic_daw::maxOutputRoutes;
     enum class EndpointState
     {
         stopped,
@@ -68,144 +64,144 @@ public:
         juce::String restoreError;
         bool available = false;
         bool bypassed = false;
+        bool active = true;
         int reportedLatencySamples = 0;
+        int effectiveLatencySamples = 0;
     };
 
+    struct LatencySnapshot : mic_daw::LatencyObservation::Snapshot
+    {
+        double effectiveFifoMs = 0.0;
+        int observationSeconds = mic_daw::latencyObservationSeconds;
+        juce::String detail;
+    };
+
+    using RouteConfig = mic_daw::OutputRouteConfig;
+    struct ChainInfo { juce::String id, name; int latencySamples = 0; };
     AudioEngine();
     ~AudioEngine() override;
-
-    void setBridgeEnabled(bool shouldRun);
-    [[nodiscard]] bool isBridgeEnabled() const noexcept { return bridgeEnabled; }
-
-    void setAutoRecover(bool shouldRecover);
-    [[nodiscard]] bool isAutoRecoverEnabled() const noexcept { return autoRecover; }
-
-    void setInputDevice(const juce::String& name);
-    void setOutputDevice(const juce::String& name);
-    [[nodiscard]] const juce::String& getDesiredInputDevice() const noexcept;
-    [[nodiscard]] const juce::String& getDesiredOutputDevice() const noexcept;
-
-    // 0: input 1 as mono, 1: input 2 as mono, 2: input 1/2 stereo.
-    void setInputChannelMode(int mode);
-    [[nodiscard]] int getInputChannelMode() const noexcept;
-
+    std::vector<ChainInfo> getChains() const;
+    juce::String getSelectedChainId() const;
+    juce::Result selectChain(const juce::String& id);
+    juce::Result addChain(const juce::String& name);
+    juce::Result duplicateChain(const juce::String& id, const juce::String& name);
+    juce::Result renameChain(const juce::String& id, const juce::String& name);
+    juce::Result removeChain(const juce::String& id);
+    int getTotalPluginCount() const;
+    int getDspSampleRate() const noexcept { return dspSampleRate; }
+    juce::Result setDspSampleRate(int);
+    RouteConfig getOutputRoute(int index) const;
+    juce::Result setOutputRoute(int index, const RouteConfig&);
+    juce::StringArray getRouteDevices(int index) const;
+    juce::StringArray getRouteChannelNames(int index) const;
+    juce::Array<int> getRouteBufferSizes(int index) const;
+    EndpointSnapshot getRouteSnapshot(int index) const;
+    juce::String getRouteDiagnostics(int index) const;
+    juce::Result showRouteControlPanel(int index);
+    float getRoutePeak(int index) const;
+    float getRouteHeldPeak(int index) const;
+    float getRouteRms(int index) const;
+    float getInputGainDb() const noexcept { return inputGain.decibels(); }
+    juce::Result setInputGainDb(float);
+    float getInputPostGainPeak() const noexcept { return inputPostGainPeak.take(); }
+    float getInputHeldPeak() const noexcept { return inputHeldPeak.peek(); }
+    float getInputRawHeldPeak() const noexcept { return inputRawHeldPeak.peek(); }
+    float getInputPostGainRms() const noexcept { return inputPostGainRms.load(); }
+    bool isInputRawClipped() const noexcept { return inputRawClip.get(); }
+    bool isInputPostGainClipped() const noexcept { return inputPostGainClip.get(); }
+    bool isInputClipped() const noexcept { return isInputRawClipped() || isInputPostGainClipped(); }
+    bool isRouteClipped(int index) const noexcept;
+    void resetInputClip() noexcept { inputRawClip.reset(); inputPostGainClip.reset(); inputHeldPeak.reset(); inputRawHeldPeak.reset(); }
+    void resetRouteClip(int index) noexcept;
+    void setBridgeEnabled(bool);
+    bool isBridgeEnabled() const noexcept { return bridgeEnabled; }
+    void setAutoRecover(bool value) { autoRecover = value; notifyStateChanged(); }
+    bool isAutoRecoverEnabled() const noexcept { return autoRecover; }
+    void setInputDevice(const juce::String&);
+    const juce::String& getDesiredInputDevice() const noexcept { return inputDevice; }
+    const juce::String& getInputBackend() const noexcept { return inputBackend; }
+    juce::Result setInputBackend(const juce::String&);
+    int getInputBufferSize() const noexcept { return inputBufferSize; }
+    juce::Result setInputBufferSize(int);
+    juce::Array<int> getInputBufferSizes() const;
+    void setInputChannelMode(int);
+    int getInputChannelMode() const noexcept { return inputChannelMode.load(); }
+    juce::Result showInputControlPanel();
     void refreshDeviceLists();
-    [[nodiscard]] juce::StringArray getInputDevices() const;
-    [[nodiscard]] juce::StringArray getOutputDevices() const;
-    [[nodiscard]] juce::String getDefaultInputDevice() const;
-    [[nodiscard]] juce::String findPreferredCableOutput() const;
-
+    juce::StringArray getInputDevices() const;
+    juce::String getDefaultInputDevice() const;
+    juce::String findPreferredCableOutput() const;
     void retryNow();
-    [[nodiscard]] juce::Result loadPlugin(int slotIndex, const juce::File& module);
-    void clearPlugin(int slotIndex);
+    EndpointSnapshot getInputSnapshot() const;
+    MeterSnapshot getMeterSnapshot() const noexcept;
+    mic_daw::ProcessingTiming::Snapshot getProcessingTiming() const noexcept;
+    juce::StringArray getRecentLog() const;
+    bool isDuplexAsio() const noexcept;
+    double getEffectiveFifoTargetMs() const noexcept;
+    juce::Result startLatencyObservation(int route = 0);
+    int getObservedRoute() const noexcept { return observedRoute; }
+    LatencySnapshot getLatencySnapshot() const;
+    juce::Result applyLatencyRecommendation();
+    std::uint64_t getPluginChangeRevision() const noexcept { return pluginChangeRevision.load(std::memory_order_acquire); }
+    // Only published chains, excluding notifications from a staged target.
+    std::uint64_t getCurrentPluginStateRevision() const noexcept;
+    juce::Result loadPlugin(int, const juce::File&);
+    void clearPlugin(int);
     void clearAllPlugins();
-    [[nodiscard]] bool movePlugin(int slotIndex, int destinationIndex);
-    void setPluginBypassed(int slotIndex, bool bypassed);
-    [[nodiscard]] std::vector<PluginSlotSnapshot> getPluginSlots() const;
-    [[nodiscard]] juce::AudioPluginInstance* getPlugin(int slotIndex) const noexcept;
-    // Message thread only. Failed captures leave the destination unchanged;
-    // failed imports leave the complete live rack unchanged.
-    [[nodiscard]] juce::Result captureChainPreset(mic_daw::ChainPreset& preset);
-    [[nodiscard]] juce::Result applyChainPreset(const mic_daw::ChainPreset& preset);
-    // Seed properties with UI preferences first. Fresh capture failure leaves
-    // the snapshot unchanged; no stale plugin blob is exported as a new save.
-    [[nodiscard]] juce::Result captureSettingsSnapshot(
-        mic_daw::SettingsSnapshot& snapshot, bool allowBlocking = false);
-    // Preparation and the optional durable-write callback precede publication.
-    // Missing hardware after publication uses ordinary endpoint recovery.
-    [[nodiscard]] juce::Result applySettingsSnapshot(
-        const mic_daw::SettingsSnapshot& snapshot,
-        const std::function<juce::Result()>& beforeCommit = {});
-    [[nodiscard]] std::uint64_t getPluginChangeRevision() const noexcept
-    {
-        return pluginChangeRevision.load(std::memory_order_acquire);
-    }
+    bool movePlugin(int, int);
+    void setPluginBypassed(int, bool);
+    juce::Result setPluginActive(int, bool);
+    std::vector<PluginSlotSnapshot> getPluginSlots() const;
+    juce::AudioPluginInstance* getPlugin(int) const noexcept;
+    juce::Result captureChainPreset(mic_daw::ChainPreset&);
+    juce::Result applyChainPreset(const mic_daw::ChainPreset&);
+    juce::Result captureSettingsSnapshot(mic_daw::SettingsSnapshot&, bool allowBlocking = false);
+    juce::Result capturePresetSnapshot(mic_daw::SettingsSnapshot&);
+    juce::Result applySettingsSnapshot(const mic_daw::SettingsSnapshot&, const std::function<juce::Result()>& beforeCommit = {},
+        const std::function<juce::Result()>& beforePublish = {});
+    juce::Result restoreSettings(juce::PropertiesFile&);
+    juce::Result saveSettings(juce::PropertiesFile&, bool allowBlocking = false);
 
-    [[nodiscard]] EndpointSnapshot getInputSnapshot() const;
-    [[nodiscard]] EndpointSnapshot getOutputSnapshot() const;
-    // One UI consumer: peak values consume maxima since the previous snapshot.
-    [[nodiscard]] MeterSnapshot getMeterSnapshot() const noexcept;
-    [[nodiscard]] juce::StringArray getRecentLog() const;
-
-    void restoreSettings(juce::PropertiesFile& settings);
-    // Call on the message thread. Metadata and each slot's last valid state are
-    // always written; failure means one or more current snapshots need a retry.
-    // Blocking snapshots are permitted only after the bridge has been stopped.
-    [[nodiscard]] juce::Result saveSettings(juce::PropertiesFile& settings,
-                                           bool allowBlocking = false);
-
+    // Compatibility wrappers address route 1/2 only; neither is the render owner.
+    void setOutputDevice(const juce::String&);
+    const juce::String& getDesiredOutputDevice() const noexcept;
+    const juce::String& getOutputBackend() const noexcept;
+    juce::Result setOutputBackend(const juce::String&);
+    int getOutputBufferSize() const noexcept;
+    juce::Result setOutputBufferSize(int);
+    juce::Array<int> getOutputBufferSizes() const { return getRouteBufferSizes(0); }
+    int getFifoTargetMs() const noexcept;
+    juce::Result setFifoTargetMs(int);
+    juce::Result showOutputControlPanel() { return showRouteControlPanel(0); }
+    int getOutputChannelSelection() const noexcept;
+    juce::Result setOutputChannelSelection(int);
+    juce::StringArray getOutputChannelNames() const { return getRouteChannelNames(0); }
+    bool getMainOutputEnabled() const noexcept;
+    void setMainOutputEnabled(bool);
+    juce::StringArray getOutputDevices() const { return getRouteDevices(0); }
+    EndpointSnapshot getOutputSnapshot() const { return getRouteSnapshot(0); }
+    bool getSecondaryOutputEnabled() const noexcept;
+    juce::Result setSecondaryOutputEnabled(bool);
+    juce::String getSecondaryOutputBackend() const;
+    juce::Result setSecondaryOutputBackend(const juce::String&);
+    juce::StringArray getSecondaryOutputDevices() const { return getRouteDevices(1); }
+    juce::String getDesiredSecondaryOutputDevice() const;
+    juce::Result setSecondaryOutputDevice(const juce::String&);
+    juce::StringArray getSecondaryOutputChannelNames() const { return getRouteChannelNames(1); }
+    int getSecondaryOutputChannelSelection() const noexcept;
+    juce::Result setSecondaryOutputChannelSelection(int);
+    juce::Array<int> getSecondaryOutputBufferSizes() const { return getRouteBufferSizes(1); }
+    int getSecondaryOutputBufferSize() const noexcept;
+    juce::Result setSecondaryOutputBufferSize(int);
+    int getSecondaryOutputFifoMs() const noexcept;
+    juce::Result setSecondaryOutputFifoMs(int);
+    EndpointSnapshot getSecondaryOutputSnapshot() const { return getRouteSnapshot(1); }
+    juce::String getSecondaryOutputDiagnostics() const { return getRouteDiagnostics(1); }
 private:
+    friend struct AudioEngineTestAccess;
+    friend struct PresetRestoreTestAccess;
     class SharedWasapiDeviceManager final : public juce::AudioDeviceManager
-    {
-    protected:
-        void createAudioDeviceTypes(juce::OwnedArray<juce::AudioIODeviceType>& types) override;
-    };
-
-    class StereoRingBuffer final
-    {
-    public:
-        explicit StereoRingBuffer(std::size_t capacityFrames);
-
-        int push(const float* left, const float* right, int frames) noexcept;
-        [[nodiscard]] std::size_t available() const noexcept;
-        [[nodiscard]] float peek(int channel, std::size_t offset) const noexcept;
-        void consume(std::size_t frames) noexcept;
-        void requestClear() noexcept;
-        bool applyPendingClear() noexcept;
-        [[nodiscard]] std::size_t capacity() const noexcept { return capacityFrames; }
-        [[nodiscard]] std::uint64_t getOverrunCount() const noexcept;
-
-    private:
-        const std::size_t capacityFrames;
-        std::array<std::vector<float>, 2> channels;
-        std::atomic<std::uint64_t> readPosition { 0 };
-        std::atomic<std::uint64_t> writePosition { 0 };
-        std::atomic<bool> clearRequested { false };
-        std::atomic<std::uint64_t> overruns { 0 };
-    };
-
-    class InputCallback final : public juce::AudioIODeviceCallback
-    {
-    public:
-        explicit InputCallback(AudioEngine& ownerToUse) : owner(ownerToUse) {}
-
-        void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
-                                              int numInputChannels,
-                                              float* const* outputChannelData,
-                                              int numOutputChannels,
-                                              int numSamples,
-                                              const juce::AudioIODeviceCallbackContext&) override;
-        void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
-        void audioDeviceStopped() override;
-        void audioDeviceError(const juce::String&) override;
-
-    private:
-        AudioEngine& owner;
-        mic_daw::RollingRmsMeter rmsMeter;
-        int meterChannelMode = -1;
-    };
-
-    class OutputCallback final : public juce::AudioIODeviceCallback
-    {
-    public:
-        explicit OutputCallback(AudioEngine& ownerToUse) : owner(ownerToUse) {}
-
-        void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
-                                              int numInputChannels,
-                                              float* const* outputChannelData,
-                                              int numOutputChannels,
-                                              int numSamples,
-                                              const juce::AudioIODeviceCallbackContext&) override;
-        void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
-        void audioDeviceStopped() override;
-        void audioDeviceError(const juce::String&) override;
-
-    private:
-        AudioEngine& owner;
-        juce::AudioBuffer<float> processingBuffer;
-        mic_daw::RollingRmsMeter rmsMeter;
-    };
-
+    { void createAudioDeviceTypes(juce::OwnedArray<juce::AudioIODeviceType>&) override; };
     class PluginRuntime final : private juce::AudioProcessorListener
     {
     public:
@@ -216,6 +212,8 @@ private:
         void prepare(double sampleRate, int maximumBlockSize);
         void release();
         void process(juce::AudioBuffer<float>& buffer, int numSamples) noexcept;
+        [[nodiscard]] juce::Result setActive(bool shouldBeActive);
+        [[nodiscard]] bool isActive() const noexcept { return active.load(std::memory_order_acquire); }
 
         void setBypassed(bool shouldBypass) noexcept
         {
@@ -231,33 +229,61 @@ private:
         {
             return lifecycleFaulted.load(std::memory_order_acquire);
         }
+        struct PreparationState { bool bypass, lifecycleFault, pendingFault; };
+        PreparationState preparationState() const noexcept
+        { return { bypassed.load(), lifecycleFaulted.load(), faulted.load() }; }
+        void restorePreparationState(PreparationState state) noexcept
+        {
+            bypassed.store(state.bypass);
+            lifecycleFaulted.store(state.lifecycleFault);
+            faulted.store(state.pendingFault);
+        }
         [[nodiscard]] bool hasExpectedLayout() const;
         [[nodiscard]] int getReportedLatencySamples() const noexcept
         {
             return reportedLatencySamples.load(std::memory_order_relaxed);
         }
+        [[nodiscard]] int getEffectiveLatencySamples() const noexcept
+        {
+            return processingState().effectiveLatency(getReportedLatencySamples());
+        }
+        std::uint64_t getStateRevision() const noexcept { return stateRevision.load(std::memory_order_acquire); }
 
     private:
+        [[nodiscard]] mic_daw::PluginProcessingState processingState() const noexcept
+        {
+            return { isActive(), processReady.load(std::memory_order_acquire),
+                     disabledAfterProcessFault.load(std::memory_order_acquire) };
+        }
         void audioProcessorParameterChanged(juce::AudioProcessor*, int index, float) override
         {
             if (juce::isPositiveAndBelow(index, static_cast<int>(parameterAffectsState.size()))
                 && parameterAffectsState[static_cast<std::size_t>(index)] == 0)
                 return;
             changeRevision.fetch_add(1, std::memory_order_release);
+            stateRevision.fetch_add(1, std::memory_order_release);
         }
         void audioProcessorChanged(juce::AudioProcessor*,
                                    const juce::AudioProcessorListener::ChangeDetails& details) override
         {
-            if (details.programChanged || details.nonParameterStateChanged)
+            if (details.programChanged || details.nonParameterStateChanged || details.latencyChanged)
+            {
+                if (details.latencyChanged && plugin != nullptr)
+                    reportedLatencySamples.store(std::max(0, plugin->getLatencySamples()),
+                                                 std::memory_order_relaxed);
                 changeRevision.fetch_add(1, std::memory_order_release);
+                stateRevision.fetch_add(1, std::memory_order_release);
+            }
         }
         std::atomic<std::uint64_t>& changeRevision;
+        std::atomic<std::uint64_t> stateRevision { 0 };
         // Constructed before listener registration, never changed while live.
         std::vector<unsigned char> parameterAffectsState;
         std::unique_ptr<juce::AudioPluginInstance> plugin;
         juce::MidiBuffer midi;
         juce::AudioBuffer<float> dryBuffer;
         std::atomic<bool> bypassed { false };
+        std::atomic<bool> active { true };
         std::atomic<bool> faulted { false };
         std::atomic<bool> disabledAfterProcessFault { false };
         std::atomic<bool> lifecycleFaulted { false };
@@ -282,139 +308,109 @@ private:
         juce::String restoreError;
     };
 
-    struct EndpointControl
+    struct Chain
     {
-        juce::String desiredDevice;
-        juce::String lastError;
-        int retryCount = 0;
-        mic_daw::RecoveryState recovery;
-        std::int64_t lastObservedCallbackMs = 0;
-
-        std::atomic<bool> callbackRunning { false };
-        std::atomic<bool> callbackError { false };
-        std::atomic<bool> expectedDeviceConfigured { false };
-        std::atomic<std::int64_t> expectedDeviceHash { 0 };
-        std::atomic<std::int64_t> callbackDeviceHash { 0 };
-        std::atomic<std::int64_t> lastCallbackMs { 0 };
-        std::atomic<double> sampleRate { 0.0 };
-        std::atomic<int> bufferSize { 0 };
-
-        void armCallbackFor(const juce::String& deviceName) noexcept
-        {
-            expectedDeviceHash.store(static_cast<std::int64_t>(deviceName.hashCode64()),
-                                     std::memory_order_relaxed);
-            expectedDeviceConfigured.store(deviceName.isNotEmpty(),
-                                           std::memory_order_release);
-        }
-
-        void disarmCallback() noexcept
-        {
-            expectedDeviceConfigured.store(false, std::memory_order_release);
-        }
-
-        void setCallbackDevice(const juce::String& deviceName) noexcept
-        {
-            callbackDeviceHash.store(static_cast<std::int64_t>(deviceName.hashCode64()),
-                                     std::memory_order_release);
-        }
-
-        void clearCallbackDevice() noexcept
-        {
-            callbackDeviceHash.store(0, std::memory_order_release);
-        }
-
-        [[nodiscard]] bool callbackIsAuthorized() const noexcept
-        {
-            if (!expectedDeviceConfigured.load(std::memory_order_acquire))
-                return false;
-
-            return callbackDeviceHash.load(std::memory_order_acquire)
-                   == expectedDeviceHash.load(std::memory_order_relaxed);
-        }
+        juce::String id, name;
+        std::vector<std::unique_ptr<PluginSlot>> slots;
+        juce::AudioBuffer<float> buffer;
+        mic_daw::SampleRateConverter deviceConverter;
+        bool deviceConverterWasUsed = false;
     };
-
-    void timerCallback() override;
-    void changeListenerCallback(juce::ChangeBroadcaster*) override;
-
-    void initialiseDeviceManagers();
-    [[nodiscard]] juce::Result loadPluginInternal(int slotIndex,
-                                                 const juce::File& module,
-                                                 const juce::String& preferredIdentifier,
-                                                 const juce::String& preferredFormatName,
-                                                 const juce::String& stateBase64,
-                                                 bool bypassed,
-                                                 bool restoring);
-    [[nodiscard]] juce::Result createPluginSlot(
-        const juce::File& module,
-        const juce::String& preferredIdentifier,
-        const juce::String& preferredFormatName,
-        const juce::String& stateBase64,
-        bool bypassed,
-        std::unique_ptr<PluginSlot>& createdSlot);
-    void detachInputCallback();
-    void attachInputCallback();
-    void detachOutputCallback();
-    void attachOutputCallback();
-    void preparePluginChain(double sampleRate, int maximumBlockSize);
-    void releasePluginChain();
-    void attemptInputOpen();
-    void attemptOutputOpen();
-    void scheduleFailure(EndpointControl& endpoint, const juce::String& error, bool closeDevice);
-    void requestImmediateRetry(EndpointControl& endpoint);
-    void checkEndpointHealth(EndpointControl& endpoint, bool isInput, std::int64_t nowMs);
-    [[nodiscard]] bool bridgeMayUseDevices() const noexcept
+    struct Route
     {
-        return bridgeEnabled;
-    }
-    [[nodiscard]] static EndpointState toPublicState(const EndpointControl& endpoint,
-                                                     bool bridgeEnabled) noexcept;
-
-    void renderInput(juce::AudioBuffer<float>& destination, int numSamples) noexcept;
-    void processOutput(juce::AudioBuffer<float>& buffer, int numSamples) noexcept;
-    void addLog(const juce::String& line);
+        RouteConfig config;
+        mic_daw::SecondaryOutputTransport transport;
+        std::atomic<int> session { -1 }, chain { 0 }, fifoMs { 20 };
+        std::atomic<bool> enabled { false };
+        mutable mic_daw::PeakAccumulator peak;
+        mic_daw::PeakAccumulator heldPeak;
+        std::atomic<float> rms { 0.0f };
+        mic_daw::EndpointGain gain;
+        mic_daw::ClipLatch clip;
+        juce::StringArray channels;
+    };
+    struct Session final : juce::AudioIODeviceCallback
+    {
+        explicit Session(AudioEngine& e, int i) : owner(e), index(i) {}
+        AudioEngine& owner;
+        int index;
+        SharedWasapiDeviceManager manager;
+        juce::String key, backend, device, error;
+        int bufferRequest = 0;
+        std::vector<int> routes;
+        bool capture = false, registered = false;
+        std::atomic<bool> authorized { false }, running { false }, fault { false };
+        std::atomic<bool> oversizedFormat { false };
+        std::atomic<double> rate { 0.0 };
+        std::atomic<int> block { 0 };
+        std::atomic<std::int64_t> lastCallback { 0 };
+        std::int64_t retryAt = 0;
+        int retries = 0;
+        juce::AudioBuffer<float> scratch;
+        std::array<mic_daw::PackedOutputRoute, kMaxOutputRoutes> mappings;
+        std::array<mic_daw::RollingRmsMeter, kMaxOutputRoutes> meters;
+        void audioDeviceIOCallbackWithContext(const float* const*, int, float* const*, int, int,
+            const juce::AudioIODeviceCallbackContext&) override;
+        void audioDeviceAboutToStart(juce::AudioIODevice*) override;
+        void audioDeviceStopped() override;
+        void audioDeviceError(const juce::String&) override;
+    };
+    void reconcileSessions();
+    void openSession(Session&);
+    void closeSession(Session&);
+    void pauseCapture();
+    void resumeCapture();
+    void invalidateTransports();
+    void timerCallback() override;
+    void renderCapture(Session&, const float* const*, int, float* const*, int, int);
+    void renderSession(Session&, float* const*, int, int);
+    bool sourceReady() const noexcept;
+    void updateLatencyObservation();
+    mic_daw::TransportCounters transportCounters(bool&) const;
+    static std::int64_t nowMs() noexcept;
+    juce::AudioIODeviceType* getBackendType(SharedWasapiDeviceManager&, const juce::String&) const;
+    juce::String selectBackend(SharedWasapiDeviceManager&, const juce::String&);
+    juce::Result createPluginSlot(const juce::File&, const juce::String&, const juce::String&, const juce::String&, bool, std::unique_ptr<PluginSlot>&);
+    juce::Result stageSlots(const mic_daw::ChainPreset&, std::vector<std::unique_ptr<PluginSlot>>&, bool preserveMissing);
+    juce::Result captureSlots(const Chain&, mic_daw::ChainPreset&, bool);
+    Chain* findChain(const juce::String&) const;
+    std::vector<std::unique_ptr<PluginSlot>>& selectedSlots();
+    const std::vector<std::unique_ptr<PluginSlot>>& selectedSlots() const;
+    void prepareChains(double, int);
+    juce::Result captureChainSnapshot(const Chain&, mic_daw::ChainPreset&);
+    void addLog(const juce::String&);
     void notifyStateChanged();
-    [[nodiscard]] juce::AudioIODeviceType* getWasapiType(SharedWasapiDeviceManager& manager) const;
-    [[nodiscard]] static std::int64_t nowMs() noexcept;
-
-    SharedWasapiDeviceManager inputManager;
-    SharedWasapiDeviceManager outputManager;
-    InputCallback inputCallback { *this };
-    OutputCallback outputCallback { *this };
-    bool inputCallbackRegistered = false;
-    bool outputCallbackRegistered = false;
-
-    StereoRingBuffer ring { 131072 };
-    // Declared before the slots so listeners never outlive their counter.
-    std::atomic<std::uint64_t> pluginChangeRevision { 0 };
-    std::vector<std::unique_ptr<PluginSlot>> pluginSlots;
+    SharedWasapiDeviceManager discoveryManager;
+    std::array<std::unique_ptr<Session>, kMaxOutputRoutes + 1> sessions;
+    std::array<Route, kMaxOutputRoutes> routes;
+    std::atomic<std::uint64_t> pluginChangeRevision { 0 }, audioConfigurationRevision { 0 }, capturedInputFrames { 0 };
+    std::vector<std::unique_ptr<Chain>> chains;
+    juce::String selectedChainId = "chain-1", inputDevice, inputBackend = "wasapi";
+    int inputBufferSize = 0;
+    int dspSampleRate = 48000;
+    int stagingDspRate = 0;
+    std::atomic<bool> captureConversionResetPending { false };
+    std::atomic<int> observedRoute { 0 };
+    std::atomic<int> inputChannelMode { 0 }, minimumFifoFrames { 131072 };
+    bool bridgeEnabled = false, autoRecover = true;
+    double preparedRate = 0.0;
+    int preparedBlock = 0;
     juce::AudioPluginFormatManager pluginFormats;
-
-    EndpointControl inputEndpoint;
-    EndpointControl outputEndpoint;
-    juce::StringArray inputDevices;
-    juce::StringArray outputDevices;
-
-    bool bridgeEnabled = false;
-    bool autoRecover = true;
-    bool deviceListDirty = true;
-    std::int64_t nextDeviceScanMs = 0;
-    std::atomic<int> inputChannelMode { 0 };
-
-    double resamplePosition = 0.0;
-    bool inputPrimed = false;
-    float inputFadeGain = 0.0f;
-    mic_daw::PeakAccumulator inputPeak;
-    mic_daw::PeakAccumulator outputPeak;
+    mic_daw::RoutingRender routingRender;
+    mic_daw::ProcessingTiming processingTiming;
+    mic_daw::LatencyObservation latencyObservation;
+    mutable mic_daw::PeakAccumulator inputPeak;
     std::atomic<float> inputRms { 0.0f };
-    std::atomic<float> outputRms { 0.0f };
-    std::atomic<int> ringOccupancy { 0 };
-    std::atomic<int> ringTarget { 0 };
-    std::atomic<double> correctionPpm { 0.0 };
-    std::atomic<std::uint64_t> underruns { 0 };
-    std::atomic<std::uint64_t> hardResyncs { 0 };
-
+    mic_daw::RollingRmsMeter inputMeter, inputPostGainMeter;
+    mic_daw::EndpointGain inputGain;
+    mic_daw::ClipLatch inputRawClip, inputPostGainClip;
+    mutable mic_daw::PeakAccumulator inputPostGainPeak;
+    mic_daw::PeakAccumulator inputHeldPeak, inputRawHeldPeak;
+    std::atomic<float> inputPostGainRms { 0.0f };
+    juce::AudioBuffer<float> inputGainBuffer;
+    mic_daw::SampleRateConverter captureConverter;
+    juce::AudioBuffer<float> deviceConvertedBuffer;
     mutable juce::CriticalSection logLock;
     juce::StringArray recentLog;
-
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AudioEngine)
 };

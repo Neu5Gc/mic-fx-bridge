@@ -27,6 +27,18 @@ void expect(bool condition, std::string_view message)
     }
 }
 
+void testHeldPeakDoesNotDecayOrConsume()
+{
+    mic_daw::PeakAccumulator held, live, peer;
+    held.publish(0.5f); live.publish(0.5f); peer.publish(0.25f);
+    expect(live.take() == 0.5f && live.take() == 0, "Live meter still consumes its own windows");
+    for (int i = 0; i < 100; ++i) { held.publish(0.1f); expect(held.peek() == 0.5f, "Sub-clipping maximum persists across quiet blocks and UI reads"); }
+    expect(std::abs(20.0f * std::log10(held.peek()) + 6.0206f) < 0.001f, "Held half scale corresponds to -6.02 dBFS");
+    held.publish(1.5f); expect(held.peek() == 1.5f, "Above-full-scale held peak remains measurable");
+    held.reset(); expect(held.peek() == 0 && peer.peek() == 0.25f, "Reset only clears selected endpoint history");
+    held.publish(0.2f); expect(held.peek() == 0.2f, "A new lower maximum can be recorded after reset");
+}
+
 void testQuietBlocksCannotEraseShortPeak()
 {
     mic_daw::PeakAccumulator meter;
@@ -178,6 +190,7 @@ static_assert(noexcept(std::declval<mic_daw::PeakAccumulator&>().reset()));
 
 int main()
 {
+    testHeldPeakDoesNotDecayOrConsume();
     testQuietBlocksCannotEraseShortPeak();
     testSilenceResetAndInputValidation();
     testOverFullScaleIsNotSaturated();
