@@ -117,7 +117,9 @@ foreach ($line in $environmentLines) {
         elseif ($name.Equals('PATH', [StringComparison]::OrdinalIgnoreCase)) {
             if ($null -eq $developerPath) { $developerPath = $value }
         }
-        else {
+        elseif ($value.Length -gt 0) {
+            # cmd's set output can include inherited empty variables. Replaying
+            # them with .NET Framework would delete them (e.g. a Git config value).
             [Environment]::SetEnvironmentVariable($name, $value, 'Process')
         }
     }

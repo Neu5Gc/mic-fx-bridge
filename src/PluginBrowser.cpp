@@ -2,6 +2,7 @@
 #include <juce_core/juce_core.h>
 #else
 #include "PluginBrowser.h"
+#include "UiTheme.h"
 #include "UiLayout.h"
 #endif
 
@@ -276,15 +277,11 @@ public:
                                 u8"파일 이름과 경로를 검색합니다. 실제 플러그인 검증은 불러올 때 진행합니다.",
                                 "Search by file name or path. Plug-ins are validated when they are loaded."),
                             juce::dontSendNotification);
-        explanation.setColour(juce::Label::textColourId, juce::Colour(0xffaab6c8));
 
         search.setTextToShowWhenEmpty(mic_daw::uiText(
                                           u8"이름 또는 폴더로 검색",
                                           "Search by name or folder"),
-                                      juce::Colour(0xff8899af));
-        search.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff151e2b));
-        search.setColour(juce::TextEditor::outlineColourId, juce::Colour(0xff354258));
-        search.setColour(juce::TextEditor::textColourId, juce::Colour(0xffe6edf7));
+                                      window.findColour(mic_daw::themeMutedTextColourId));
         search.onTextChange = [this] { updateFilter(); };
         search.onReturnKey = [this] { chooseSelected(); };
         search.onEscapeKey = [this] { window.closeButtonPressed(); };
@@ -292,17 +289,11 @@ public:
         list.setModel(this);
         list.setRowHeight(52);
         list.setMultipleSelectionEnabled(false);
-        list.setColour(juce::ListBox::backgroundColourId, juce::Colour(0xff101823));
-        list.setColour(juce::ListBox::outlineColourId, juce::Colour(0xff354258));
         list.setOutlineThickness(1);
         list.setName(mic_daw::uiText(u8"발견된 VST 파일 목록", "Discovered VST file list"));
         emptyMessage.setJustificationType(juce::Justification::centred);
-        emptyMessage.setColour(juce::Label::textColourId, juce::Colour(0xff9cabbe));
         emptyMessage.setInterceptsMouseClicks(false, false);
 
-        rootSummary.setColour(juce::Label::textColourId, juce::Colour(0xff92a8c6));
-        status.setColour(juce::Label::textColourId, juce::Colour(0xffaab6c8));
-        selectedPath.setColour(juce::Label::textColourId, juce::Colour(0xff9cabbe));
         selectedPath.setMinimumHorizontalScale(1.0f);
         selectedPath.setFont(juce::Font(juce::FontOptions(12.0f)));
 
@@ -311,7 +302,6 @@ public:
         browse.onClick = [this] { window.browseFile(); };
         choose.onClick = [this] { chooseSelected(); };
         cancel.onClick = [this] { window.closeButtonPressed(); };
-        choose.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2866b5));
         choose.setEnabled(false);
 
         for (auto* component : std::initializer_list<juce::Component*> {
@@ -342,7 +332,13 @@ public:
 
     void paint(juce::Graphics& graphics) override
     {
-        graphics.fillAll(juce::Colour(0xff101923));
+        graphics.fillAll(findColour(mic_daw::themeBackgroundColourId));
+    }
+
+    void lookAndFeelChanged() override
+    {
+        search.setTextToShowWhenEmpty("Search by name or folder", findColour(mic_daw::themeMutedTextColourId));
+        repaint();
     }
 
     void resized() override
@@ -400,21 +396,21 @@ private:
             return;
 
         if (selected)
-            graphics.fillAll(juce::Colour(0xff284a72));
+            graphics.fillAll(findColour(mic_daw::themeSelectionColourId));
         else if (row % 2 != 0)
-            graphics.fillAll(juce::Colour(0xff141f2d));
+            graphics.fillAll(findColour(mic_daw::themeInactiveColourId));
 
         auto area = juce::Rectangle<int>(width, height).reduced(11, 5);
         auto titleRow = area.removeFromTop(23);
-        graphics.setColour(juce::Colour(0xff94b9e8));
+        graphics.setColour(findColour(mic_daw::themeMutedTextColourId));
         graphics.setFont(juce::Font(juce::FontOptions(11.5f)));
         graphics.drawText("VST3",
                            titleRow.removeFromRight(55), juce::Justification::centredRight);
-        graphics.setColour(juce::Colour(0xffe6edf7));
+        graphics.setColour(findColour(mic_daw::themeTextColourId));
         graphics.setFont(juce::Font(juce::FontOptions(14.5f)));
         graphics.drawText(file->getFileNameWithoutExtension(), titleRow,
                            juce::Justification::centredLeft, true);
-        graphics.setColour(juce::Colour(0xffa2b3c8));
+        graphics.setColour(findColour(mic_daw::themeMutedTextColourId));
         graphics.setFont(juce::Font(juce::FontOptions(11.5f)));
         graphics.drawText(file->getParentDirectory().getFullPathName(), area,
                            juce::Justification::centredLeft, true);

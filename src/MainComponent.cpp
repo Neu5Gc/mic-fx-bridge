@@ -1,5 +1,6 @@
 #include "MainComponent.h"
 #include "MeterReadout.h"
+#include "RestoreProgress.h"
 #include "SettingsDiskStore.h"
 #include "UiLayout.h"
 
@@ -8,6 +9,7 @@
 
 namespace
 {
+static_assert(mic_daw::FxSlotRow::maxSlots == AudioEngine::kMaxPluginSlots);
 constexpr auto kMargin = 20;
 constexpr auto kGap = 12;
 constexpr auto kRowHeight = 30;
@@ -18,216 +20,130 @@ constexpr auto kRmsLabelWidth = 142;
 
 void styleSectionLabel(juce::Label& label)
 {
-    label.setColour(juce::Label::textColourId, juce::Colour(0xffaab6c8));
     label.setJustificationType(juce::Justification::centredLeft);
 }
 } // namespace
 
 //==============================================================================
-void MainComponent::LevelMeter::setLevel(float newLevel)
+// Vendor editors often own a native child HWND, so JUCE mouse listeners alone
+// cannot distinguish inspecting an FX from changing one of its private controls.
+class MainComponent::PluginEditorWindow::InteractionWatch final
 {
-    level = juce::jlimit(0.0f, 1.5f, newLevel);
-    repaint();
-}
-
-void MainComponent::LevelMeter::paint(juce::Graphics& graphics)
-{
-    const auto bounds = getLocalBounds().toFloat();
-    graphics.setColour(juce::Colour(0xff111722));
-    graphics.fillRoundedRectangle(bounds, 4.0f);
-
-    const auto decibels = juce::Decibels::gainToDecibels(level, -60.0f);
-    const auto proportion = juce::jlimit(0.0f, 1.0f, (decibels + 60.0f) / 60.0f);
-    auto filled = bounds.reduced(2.0f);
-    filled.setWidth(filled.getWidth() * proportion);
-
-    juce::ColourGradient gradient(juce::Colour(0xff33d17a), filled.getX(), 0.0f,
-                                  juce::Colour(0xffff5c5c), bounds.getRight(), 0.0f, false);
-    gradient.addColour(0.72, juce::Colour(0xffffc857));
-    graphics.setGradientFill(gradient);
-    graphics.fillRoundedRectangle(filled, 3.0f);
-
-    graphics.setColour(juce::Colour(0xff3c4657));
-    graphics.drawRoundedRectangle(bounds, 4.0f, 1.0f);
-}
-
-//==============================================================================
-MainComponent::FxSlotRow::FxSlotRow(int slotIndexToUse)
-    : slotIndex(slotIndexToUse),
-      loadButton(mic_daw::uiText(u8"추가", "Add"))
-{
-    numberLabel.setText("#" + juce::String(slotIndex + 1), juce::dontSendNotification);
-    numberLabel.setJustificationType(juce::Justification::centred);
-    numberLabel.setColour(juce::Label::textColourId, juce::Colour(0xff718198));
-
-    nameLabel.setJustificationType(juce::Justification::centredLeft);
-    nameLabel.setColour(juce::Label::textColourId, juce::Colour(0xffdce5f2));
-    nameLabel.setFont(juce::Font(juce::FontOptions(13.5f)));
-
-    loadButton.setTooltip(mic_daw::uiText(
-        u8"이 슬롯에 플러그인을 추가하거나 교체합니다.",
-        "Add or replace the plugin in this slot."));
-    bypassButton.setTooltip(mic_daw::uiText(
-        u8"이 플러그인만 우회합니다.",
-        "Bypass only this plugin."));
-    editorButton.setTooltip(mic_daw::uiText(
-        u8"플러그인 편집기를 엽니다.",
-        "Open the plugin editor."));
-    moveUpButton.setTooltip(mic_daw::uiText(
-        u8"한 단계 위로 이동합니다.",
-        "Move up one position."));
-    moveDownButton.setTooltip(mic_daw::uiText(
-        u8"한 단계 아래로 이동합니다.",
-        "Move down one position."));
-    removeButton.setTooltip(mic_daw::uiText(
-        u8"체인에서 제거합니다.",
-        "Remove this plugin from the chain."));
-
-    const std::array<juce::Component*, 8> components {
-        &numberLabel, &nameLabel, &loadButton, &bypassButton,
-        &editorButton, &moveUpButton, &moveDownButton, &removeButton
-    };
-
-    for (auto* component : components)
-        addAndMakeVisible(component);
-
-    loadButton.onClick = [this]
+public:
+    InteractionWatch(PluginEditorWindow& window, std::function<void()> callback)
+        : owner(window), onInteraction(std::move(callback))
     {
-        if (onLoad)
-            onLoad(slotIndex);
-    };
-    editorButton.onClick = [this]
-    {
-        if (onEdit)
-            onEdit(slotIndex);
-    };
-    removeButton.onClick = [this]
-    {
-        if (onRemove)
-            onRemove(slotIndex);
-    };
-    moveUpButton.onClick = [this]
-    {
-        if (onMove)
-            onMove(slotIndex, slotIndex - 1);
-    };
-    moveDownButton.onClick = [this]
-    {
-        if (onMove)
-            onMove(slotIndex, slotIndex + 1);
-    };
-    bypassButton.onClick = [this]
-    {
-        if (onBypass)
-            onBypass(slotIndex, bypassButton.getToggleState());
-    };
-}
-
-void MainComponent::FxSlotRow::paint(juce::Graphics& graphics)
-{
-    const auto bounds = getLocalBounds().toFloat();
-    graphics.setColour(occupied ? juce::Colour(0xff182332) : juce::Colour(0xff111923));
-    graphics.fillRoundedRectangle(bounds, 4.0f);
-    graphics.setColour(juce::Colour(occupied ? 0xff34465f : 0xff253143));
-    graphics.drawRoundedRectangle(bounds.reduced(0.5f), 4.0f, 1.0f);
-}
-
-void MainComponent::FxSlotRow::resized()
-{
-    auto area = getLocalBounds().reduced(6, 2);
-    numberLabel.setBounds(area.removeFromLeft(30));
-    area.removeFromLeft(4);
-
-    removeButton.setBounds(area.removeFromRight(50));
-    area.removeFromRight(4);
-    moveDownButton.setBounds(area.removeFromRight(32));
-    area.removeFromRight(4);
-    moveUpButton.setBounds(area.removeFromRight(32));
-    area.removeFromRight(4);
-    editorButton.setBounds(area.removeFromRight(54));
-    area.removeFromRight(4);
-    bypassButton.setBounds(area.removeFromRight(76));
-    area.removeFromRight(4);
-    loadButton.setBounds(area.removeFromRight(64));
-    area.removeFromRight(8);
-    nameLabel.setBounds(area);
-}
-
-void MainComponent::FxSlotRow::update(const AudioEngine::PluginSlotSnapshot* snapshot,
-                                      int pluginCount,
-                                      bool controlsEnabled)
-{
-    occupied = snapshot != nullptr;
-
-    if (snapshot != nullptr)
-    {
-        auto description = snapshot->name;
-        if (snapshot->formatName.isNotEmpty())
-            description += juce::String(u8"  ·  ") + snapshot->formatName;
-        if (!snapshot->available)
-            description += mic_daw::uiText(u8"  ·  복원 대기", "  |  Waiting to restore");
-        if (snapshot->reportedLatencySamples > 0)
-            description += juce::String(u8"  ·  ") + juce::String(snapshot->reportedLatencySamples) + " samples";
-
-        nameLabel.setText(description, juce::dontSendNotification);
-        nameLabel.setTooltip(snapshot->restoreError.isNotEmpty()
-                                 ? snapshot->path + "\n" + snapshot->restoreError
-                                 : snapshot->path);
-        nameLabel.setColour(juce::Label::textColourId,
-                            !snapshot->available ? juce::Colour(0xffffa35c)
-                            : snapshot->bypassed ? juce::Colour(0xff7f8da1)
-                                                 : juce::Colour(0xffdce5f2));
-        loadButton.setButtonText(mic_daw::uiText(u8"교체", "Replace"));
-        bypassButton.setToggleState(snapshot->bypassed, juce::dontSendNotification);
+        active = this;
+        hook = SetWindowsHookExW(WH_GETMESSAGE, onMessage, nullptr, GetCurrentThreadId());
+        if (hook == nullptr) mark(); // retain conservative saving if observation is unavailable
+        else EnumChildWindows(static_cast<HWND>(owner.getWindowHandle()),
+            [](HWND child, LPARAM context) -> BOOL
+            {
+                if (GetWindowThreadProcessId(child, nullptr) == GetCurrentThreadId()) return TRUE;
+                reinterpret_cast<InteractionWatch*>(context)->mark();
+                return FALSE;
+            }, reinterpret_cast<LPARAM>(this));
     }
-    else
+    ~InteractionWatch()
     {
-        nameLabel.setText(mic_daw::uiText(u8"비어 있음", "Empty"), juce::dontSendNotification);
-        nameLabel.setTooltip({});
-        nameLabel.setColour(juce::Label::textColourId, juce::Colour(0xff66758a));
-        loadButton.setButtonText(mic_daw::uiText(u8"추가", "Add"));
-        bypassButton.setToggleState(false, juce::dontSendNotification);
+        if (hook != nullptr) UnhookWindowsHookEx(hook);
+        if (active == this) active = nullptr;
     }
+    bool receivedInput = false;
+private:
+    void mark()
+    {
+        receivedInput = true;
+        onInteraction();
+    }
+    static LRESULT CALLBACK onMessage(int code, WPARAM mode, LPARAM data)
+    {
+        if (code == HC_ACTION && mode == PM_REMOVE && active != nullptr && !active->receivedInput
+            && active->targetsContent(*reinterpret_cast<const MSG*>(data)))
+            active->mark();
+        return CallNextHookEx(nullptr, code, mode, data);
+    }
+    bool targetsContent(const MSG& msg) const
+    {
+        const bool key = msg.message == WM_KEYDOWN || msg.message == WM_PASTE;
+        if (!key && msg.message != WM_LBUTTONDOWN && msg.message != WM_LBUTTONDBLCLK
+            && msg.message != WM_RBUTTONDOWN && msg.message != WM_MOUSEWHEEL
+            && msg.message != WM_MOUSEHWHEEL && msg.message != WM_POINTERDOWN) return false;
+        auto window = static_cast<HWND>(owner.getWindowHandle());
+        if (msg.hwnd == nullptr || window == nullptr) return false;
+        if (IsChild(window, msg.hwnd)) return true;
+        if (msg.hwnd != window) return GetAncestor(msg.hwnd, GA_ROOTOWNER) == window;
+        if (key) return true;
+        RECT client {};
+        auto point = msg.pt;
+        if (!GetClientRect(window, &client) || !ScreenToClient(window, &point)
+            || client.right <= 0 || client.bottom <= 0) return false;
+        return owner.getContentComponent()->getBounds().contains(
+            MulDiv(point.x, owner.getWidth(), client.right), MulDiv(point.y, owner.getHeight(), client.bottom));
+    }
+    PluginEditorWindow& owner;
+    std::function<void()> onInteraction;
+    HHOOK hook = nullptr;
+    inline static thread_local InteractionWatch* active = nullptr;
+};
 
-    const auto canAddHere = slotIndex == pluginCount
-                            && pluginCount < AudioEngine::kMaxPluginSlots;
-    loadButton.setEnabled(controlsEnabled && (occupied || canAddHere));
-    const auto available = snapshot != nullptr && snapshot->available;
-    bypassButton.setEnabled(controlsEnabled && available);
-    editorButton.setEnabled(controlsEnabled && available);
-    removeButton.setEnabled(controlsEnabled && occupied);
-    moveUpButton.setEnabled(controlsEnabled && occupied && slotIndex > 0);
-    moveDownButton.setEnabled(controlsEnabled && occupied && slotIndex + 1 < pluginCount);
-    repaint();
-}
-
-//==============================================================================
 MainComponent::PluginEditorWindow::PluginEditorWindow(
     juce::AudioPluginInstance& plugin,
-    std::function<void()> closeCallback)
+    juce::LookAndFeel& hostLookAndFeel,
+    std::function<void()> closeCallback, std::function<void()> interactionCallback)
     : juce::DocumentWindow(plugin.getName(),
                            juce::Colour(0xff171d27),
                            juce::DocumentWindow::minimiseButton
-                               | juce::DocumentWindow::closeButton),
+                               | juce::DocumentWindow::closeButton, false),
       onClose(std::move(closeCallback))
 {
     juce::AudioProcessorEditor* editor = nullptr;
     if (plugin.hasEditor())
         editor = plugin.createEditorAndMakeActive();
     if (editor == nullptr)
+    {
         editor = new juce::GenericAudioProcessorEditor(plugin);
+        editor->setLookAndFeel(&hostLookAndFeel);
+    }
 
-    setUsingNativeTitleBar(true);
+    setTitleBarHeight(28);
     setContentOwned(editor, true);
     setResizable(editor->isResizable(), false);
     centreWithSize(getWidth(), getHeight());
+    addToDesktop();
     setVisible(true);
     toFront(true);
+    interaction = std::make_unique<InteractionWatch>(*this, std::move(interactionCallback));
 }
+
+bool MainComponent::PluginEditorWindow::receivedEditorInput() const { return interaction->receivedInput; }
 
 MainComponent::PluginEditorWindow::~PluginEditorWindow()
 {
+    interaction.reset();
     clearContentComponent();
+}
+
+juce::Component::WindowControlKind MainComponent::PluginEditorWindow::findControlAtPoint(juce::Point<float> point) const
+{
+    // Use the button bounds here. Component::contains on a desktop child
+    // queries WindowFromPoint, which can re-enter the native hit test.
+    if (auto* close = getCloseButton(); close != nullptr && close->getBounds().toFloat().contains(point))
+        return WindowControlKind::close;
+    if (auto* minimise = getMinimiseButton(); minimise != nullptr && minimise->getBounds().toFloat().contains(point))
+        return WindowControlKind::minimise;
+    const auto kind = juce::DocumentWindow::findControlAtPoint(point);
+    // Let JUCE's component dragger handle the caption instead of routing
+    // caption movement through the Windows non-client message loop.
+    return kind == WindowControlKind::caption ? WindowControlKind::client : kind;
+}
+
+void MainComponent::PluginEditorWindow::mouseDown(const juce::MouseEvent& event)
+{
+    if (event.mods.isLeftButtonDown() && event.eventComponent == this
+        && getTitleBarArea().toFloat().contains(event.position)
+        && juce::DocumentWindow::findControlAtPoint(event.position) == WindowControlKind::caption)
+        juce::DocumentWindow::mouseDown(event);
 }
 
 void MainComponent::PluginEditorWindow::closeButtonPressed()
@@ -242,17 +158,79 @@ void MainComponent::PluginEditorWindow::closeButtonPressed()
 }
 
 //==============================================================================
-MainComponent::MainComponent()
+MainComponent::MainComponent(bool previewOnly)
+    : startupState(previewOnly ? StartupState::ready : StartupState::pending)
 {
-    configureProperties();
+    presentPresetExitPrompt = [this](const juce::MessageBoxOptions& options, std::function<void(int)> complete)
+    {
+        presetExitDialog = std::make_unique<juce::AlertWindow>(options.getTitle(), options.getMessage(), options.getIconType(), this);
+        presetExitDialog->setLookAndFeel(&lookAndFeel);
+        presetExitDialog->addButton(options.getButtonText(0), 1, juce::KeyPress(juce::KeyPress::returnKey));
+        presetExitDialog->addButton(options.getButtonText(1), 2);
+        presetExitDialog->addButton(options.getButtonText(2), 0, juce::KeyPress(juce::KeyPress::escapeKey));
+        presetExitDialog->enterModalState(true, juce::ModalCallbackFunction::create(
+            [safeThis = juce::Component::SafePointer<MainComponent>(this), complete = std::move(complete)](int choice)
+            {
+                if (safeThis == nullptr || safeThis->shuttingDown) return;
+                safeThis->presetExitDialog->setLookAndFeel(nullptr);
+                safeThis->presetExitDialog.reset();
+                complete(choice);
+            }), false);
+    };
+    requestApplicationQuit = [] { if (auto* app = juce::JUCEApplicationBase::getInstance()) app->systemRequestedQuit(); };
+    presentError = [this](const juce::String& title, const juce::String& message)
+    {
+        juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+            title, message, mic_daw::uiText("OK"), this);
+    };
     configureControls();
     setLookAndFeel(&lookAndFeel);
+    applyTheme(currentTheme);
     engine.addChangeListener(this);
+    if (!previewOnly)
+        updateSaveStatus(mic_daw::uiText("Restoring settings and effects..."), {}, false);
+    updateFromEngine();
+    setSize(1100, 1180);
+}
 
+void MainComponent::startStartup()
+{
+    juce::MessageManager::callAsync([safe = juce::Component::SafePointer<MainComponent>(this)]
+    {
+        if (safe == nullptr || safe->shuttingDown || safe->startupState != StartupState::pending) return;
+        if (auto* peer = safe->getPeer()) peer->performAnyPendingRepaintsNow();
+        if (safe != nullptr) safe->finishStartup();
+    });
+}
+
+void MainComponent::finishStartup()
+{
+    if (shuttingDown || startupState != StartupState::pending) return;
+    startupState = StartupState::restoring;
+    mic_daw::RestoreProgress progress("Starting Mic FX Bridge", this);
+    progress.update("Reading settings...", 0, 0);
+    const auto restoreStarted = juce::Time::getMillisecondCounterHiRes();
+    const auto displayedTheme = currentTheme;
+    if (settings == nullptr) configureProperties();
+    if (displayedTheme != currentTheme) applyTheme(currentTheme);
     if (settings != nullptr && persistenceBlockedReason.isEmpty())
     {
+        showStartupTransportPreferences();
+        if (auto* peer = getPeer()) peer->performAnyPendingRepaintsNow();
         static_cast<void>(protectSettingsBeforeSave());
-        engine.restoreSettings(*settings);
+        startupDiagnostics += "\nStartup settings and backup: "
+            + juce::String(juce::Time::getMillisecondCounterHiRes() - restoreStarted, 0) + " ms";
+        const auto restoreResult = engine.restoreSettings(*settings, [this]
+        {
+            if (!saveStatusFailed) updateSaveStatus("Preloading remaining effects...", startupDiagnostics, false);
+            if (auto* peer = getPeer()) peer->performAnyPendingRepaintsNow();
+        }, [&progress](const auto& stage, int done, int total) { progress.update(stage, done, total); });
+        if (restoreResult.failed())
+        {
+            persistenceBlockedReason = "Settings restore failed; existing settings are protected.\n"
+                + restoreResult.getErrorMessage();
+            engine.setBridgeEnabled(false);
+        }
         const auto restored = engine.getPluginSlots();
         auto availableCount = 0;
         for (const auto& slot : restored)
@@ -261,17 +239,17 @@ MainComponent::MainComponent()
         startupDiagnostics += mic_daw::uiText(u8"\n시작 복원: 저장 ", "\nStartup restore: stored ")
             + juce::String(expectedStartupPluginCount)
             + mic_daw::uiText(u8"개 / 체인 ", " / chain ")
-            + juce::String(static_cast<int>(restored.size()))
-            + mic_daw::uiText(u8"개 / 사용 가능 ", " / available ")
+            + juce::String(engine.getTotalPluginCount())
+            + mic_daw::uiText(u8"개 / 사용 가능 ", " / available in selected chain ")
             + juce::String(availableCount) + mic_daw::uiText(u8"개", "");
-        if (static_cast<int>(restored.size()) != expectedStartupPluginCount)
+        if (engine.getTotalPluginCount() != expectedStartupPluginCount)
         {
             persistenceBlockedReason = mic_daw::uiText(
                 u8"저장된 효과 수와 복원된 체인 수가 달라 기존 설정 덮어쓰기를 차단했습니다.",
                 "The stored effect count does not match the restored chain. Existing settings will not be overwritten.");
             engine.setBridgeEnabled(false);
         }
-        else if (startupSettingsProtected)
+        else if (startupSettingsProtected && persistenceBlockedReason.isEmpty())
         {
             updateSaveStatus(
                 juce::String(expectedStartupPluginCount)
@@ -286,18 +264,43 @@ MainComponent::MainComponent()
                                           "Save blocked | protecting existing settings"),
                          persistenceBlockedReason + "\n" + startupDiagnostics, true);
 
-    updateDeviceMenus();
+    startupState = StartupState::ready;
     updateFromEngine();
     autosave.saved();
     observedPluginRevision = engine.getPluginChangeRevision();
     startTimerHz(10);
-    setSize(1000, 900);
+    refreshPresets();
+    if (!presetModified && selectedPresetName.isNotEmpty() && persistenceBlockedReason.isEmpty())
+        for (const auto& entry : presetEntries)
+            if (entry.name == selectedPresetName)
+            {
+                mic_daw::SettingsSnapshot named;
+                if (mic_daw::SettingsSnapshotCodec::read(entry.file, named, mic_daw::SettingsScope::namedPreset).wasOk())
+                    engine.rememberNamedFx(named, observedPluginRevision);
+                break;
+            }
+}
+
+void MainComponent::showStartupTransportPreferences()
+{
+    const auto firstLaunch = settings->getAllProperties().size() == 0;
+    const auto show = [&](juce::ToggleButton& toggle, const char* key)
+    {
+        const auto value = settings->getValue(key);
+        const bool known = firstLaunch || value == "1" || value == "true" || value == "0" || value == "false";
+        toggle.setToggleState(firstLaunch || value == "1" || value == "true", juce::dontSendNotification);
+        toggle.setVisible(known);
+    };
+    show(bridgeToggle, "bridgeEnabled");
+    show(autoRecoverToggle, "autoRecover");
 }
 
 MainComponent::~MainComponent()
 {
     stopTimer();
     shuttingDown = true;
+    if (presetExitDialog) presetExitDialog->setLookAndFeel(nullptr);
+    presetExitDialog.reset();
 
 
     ++pluginBrowserGeneration;
@@ -310,13 +313,13 @@ MainComponent::~MainComponent()
 
     // Preserve a checkpoint before releaseResources as well as the final
     // stopped snapshot. A plugin that throws/returns empty retains its cache.
-    if (!shutdownSnapshotCommitted)
+    if (startupState == StartupState::ready && !shutdownSnapshotCommitted)
         saveSettingsNow(false);
     engine.setBridgeEnabled(false);
 
     if (settings != nullptr)
     {
-        if (!shutdownSnapshotCommitted && persistenceBlockedReason.isEmpty()
+        if (startupState == StartupState::ready && !shutdownSnapshotCommitted && persistenceBlockedReason.isEmpty()
             && protectSettingsBeforeSave())
         {
             static_cast<void>(captureAndSaveCurrentSettings(true, restartOnNextLaunch));
@@ -332,17 +335,32 @@ MainComponent::~MainComponent()
 
 bool MainComponent::prepareToQuit()
 {
+    if (startupState == StartupState::pending)
+    {
+        shuttingDown = true;
+        return true;
+    }
+    if (startupState == StartupState::restoring)
+        return false;
     if (shutdownSnapshotCommitted)
         return true;
-
-
-
-
+    if (!settingsFileBusy && pluginBrowserWindow) closePluginBrowser();
+    if (presetQuitPromptOpen || settingsFileBusy || chooserBusy)
+        return false;
     // A failed startup read must still be closable without touching its file.
     if (settings == nullptr || persistenceBlockedReason.isNotEmpty())
         return true;
+    closePluginEditor();
+    observePluginChanges();
+    verifyPendingPresetEdit();
+    if (selectedPresetName.isNotEmpty() && presetModified && !presetQuitApproved)
+    {
+        askToSavePresetBeforeQuit();
+        return false;
+    }
     if (!protectSettingsBeforeSave())
     {
+        presetQuitApproved = false;
         showError(mic_daw::uiText(u8"종료 전 저장에 실패했습니다",
                                     "Could not save before exit"),
                   saveStatusLabel.getTooltip());
@@ -350,12 +368,14 @@ bool MainComponent::prepareToQuit()
     }
 
     closePluginEditor();
+    const auto revisionBeforeFinalSaves = observedPluginRevision;
     saveSettingsNow();
     const auto restartOnNextLaunch = engine.isBridgeEnabled();
     engine.setBridgeEnabled(false);
     const auto saved = captureAndSaveCurrentSettings(true, restartOnNextLaunch);
     if (saved.failed())
     {
+        presetQuitApproved = false;
         engine.setBridgeEnabled(restartOnNextLaunch);
         const auto detail = saved.getErrorMessage();
         updateSaveStatus(mic_daw::uiText(u8"종료 전 저장 실패 · 창 유지",
@@ -370,10 +390,58 @@ bool MainComponent::prepareToQuit()
         return false;
     }
 
+    // Stopping the transport leaves the preset revision unchanged.
+    std::uint64_t verifiedRevision = 0;
+    if (!presetQuitApproved && selectedPresetName.isNotEmpty()
+        && engine.getPluginChangeRevision() != revisionBeforeFinalSaves && !matchesSavedPreset(true, verifiedRevision))
+    {
+        engine.setBridgeEnabled(restartOnNextLaunch);
+        observePluginChanges();
+        settingsChanged();
+        saveSettingsNow();
+        updateFromEngine();
+        updateSaveStatus("Newer changes pending | window kept open",
+            "The FX changed during the final save. Save the preset again, or choose No when exiting.", false);
+        return false;
+    }
+
     shutdownSnapshotCommitted = true;
     shuttingDown = true;
     stopTimer();
     return true;
+}
+
+void MainComponent::askToSavePresetBeforeQuit()
+{
+    presetQuitPromptOpen = true; settingsFileBusy = chooserBusy = true;
+    updateFromEngine();
+    auto options = juce::MessageBoxOptions().withIconType(juce::MessageBoxIconType::QuestionIcon)
+        .withTitle("Save preset before exit?")
+        .withMessage("Save changes to '" + selectedPresetName + "' before exiting?\nCurrent settings and FX chains are autosaved separately.")
+        .withButton("Yes").withButton("No").withButton("Cancel");
+    presentPresetExitPrompt(options, [safeThis = juce::Component::SafePointer<MainComponent>(this)](int choice)
+    {
+        if (safeThis == nullptr) return;
+        safeThis->presetQuitPromptOpen = false;
+        safeThis->settingsFileBusy = safeThis->chooserBusy = false;
+        safeThis->updateFromEngine();
+        if (choice != 1 && choice != 2) return;
+        if (choice == 1)
+        {
+            const auto saved = safeThis->saveSelectedPreset();
+            if (saved.failed()) { safeThis->showError("Could not save preset", saved.getErrorMessage()); return; }
+            safeThis->verifyPendingPresetEdit();
+            if (safeThis->presetModified)
+            {
+                safeThis->showError("Could not finish saving", "The FX settings changed again during saving. The current preset is still open.");
+                return;
+            }
+        }
+        // Only an explicit No may discard newer named changes. After Yes,
+        // prepareToQuit must still observe notifications arriving after save.
+        safeThis->presetQuitApproved = choice == 2;
+        safeThis->requestApplicationQuit();
+    });
 }
 
 void MainComponent::configureProperties()
@@ -408,6 +476,25 @@ void MainComponent::configureProperties()
     pluginSearchRoots.trim();
     pluginSearchRoots.removeEmptyStrings();
     pluginSearchRoots.removeDuplicates(true);
+    currentTheme = mic_daw::readUiTheme(settings->getAllProperties());
+    restorePresetAssociation();
+}
+
+void MainComponent::restorePresetAssociation()
+{
+    selectedPresetName = settings->getValue("selectedPresetName");
+    if (!mic_daw::FullPresetStore::validName(selectedPresetName)) selectedPresetName.clear();
+    presetModified = selectedPresetName.isNotEmpty() && settings->getBoolValue("presetModified", false);
+    if (presetModified)
+    {
+        // Earlier releases could persist a dirty flag from audio feedback alone.
+        const auto file = settings->getFile().getParentDirectory().getChildFile("presets")
+            .getChildFile("preset-" + selectedPresetName + ".settings");
+        mic_daw::SettingsSnapshot named;
+        if (mic_daw::SettingsSnapshotCodec::read(file, named, mic_daw::SettingsScope::namedPreset).wasOk()
+            && mic_daw::SettingsSnapshotCodec::sameNamedContents({settings->getAllProperties()}, std::move(named)))
+            presetModified = false;
+    }
 }
 
 bool MainComponent::protectSettingsBeforeSave()
@@ -430,10 +517,11 @@ void MainComponent::updateSaveStatus(const juce::String& text,
                                      const juce::String& detail,
                                      bool failed)
 {
+    saveStatusFailed = failed;
     saveStatusLabel.setText(text, juce::dontSendNotification);
     saveStatusLabel.setTooltip(detail);
     saveStatusLabel.setColour(juce::Label::textColourId,
-                              juce::Colour(failed ? 0xffffa35c : 0xff90c9ab));
+                              findColour(failed ? mic_daw::themeWarningColourId : mic_daw::themeSuccessColourId));
 }
 
 juce::Result MainComponent::saveSettingsNow(bool manual, bool allowBlocking)
@@ -469,10 +557,11 @@ juce::Result MainComponent::saveSettingsNow(bool manual, bool allowBlocking)
     }
 
     autosave.saved();
+    globalPreferenceSave.saved();
     updateSaveStatus(
         (manual ? mic_daw::uiText(u8"저장 완료 · ", "Saved | ")
                 : mic_daw::uiText(u8"자동 저장 완료 · ", "Autosaved | "))
-            + juce::String(static_cast<int>(engine.getPluginSlots().size()))
+            + juce::String(engine.getTotalPluginCount())
             + mic_daw::uiText(u8"개 · ", " effects | ")
             + juce::Time::getCurrentTime().formatted("%H:%M:%S"),
         settings->getFile().getFullPathName()
@@ -489,17 +578,23 @@ juce::Result MainComponent::captureAndSaveCurrentSettings(bool allowBlocking,
     preferences.set("lastPluginDirectory", lastPluginDirectory);
     preferences.set("vstSearchRoots", pluginSearchRoots.joinIntoString("\n"));
     preferences.set("bridgeEnabled", restartOnNextLaunch ? "1" : "0");
+    preferences.set("selectedPresetName", selectedPresetName);
+    preferences.set("presetModified", presetModified ? "1" : "0");
+    mic_daw::writeUiTheme(preferences, currentTheme);
     return mic_daw::captureAndSaveSettings(*settings, [&]
     {
         return engine.saveSettings(*settings, allowBlocking);
     }, preferences);
 }
 
-void MainComponent::settingsChanged()
+void MainComponent::settingsChanged(bool affectsPreset)
 {
     if (shuttingDown || persistenceBlockedReason.isNotEmpty())
         return;
-    autosave.changed(juce::Time::getMillisecondCounterHiRes());
+    if (affectsPreset) presetModified = selectedPresetName.isNotEmpty();
+    if (presetModified) markSelectedPresetItem();
+    auto& pendingSave = affectsPreset ? autosave : globalPreferenceSave;
+    pendingSave.changed(juce::Time::getMillisecondCounterHiRes());
     updateSaveStatus(mic_daw::uiText(u8"변경됨 · 자동 저장 대기", "Changes pending | autosave in 5 seconds"),
                      mic_daw::uiText(u8"마지막 변경 후 5초 동안 추가 변경이 없으면 저장합니다.",
                                      "Saves after five seconds without another change."), false);
@@ -515,14 +610,42 @@ void MainComponent::observePluginChanges()
     }
 }
 
-juce::Result MainComponent::captureFullSettings(mic_daw::SettingsSnapshot& snapshot)
+void MainComponent::writeGlobalPreferences(juce::StringPairArray& values) const
+{
+    mic_daw::writeUiTheme(values, currentTheme);
+    values.set("dspSampleRate", juce::String(engine.getDspSampleRate()));
+    values.set("bridgeEnabled", engine.isBridgeEnabled() ? "1" : "0");
+    values.set("autoRecover", engine.isAutoRecoverEnabled() ? "1" : "0");
+}
+
+juce::Result MainComponent::saveGlobalPreferences()
+{
+    if (settings == nullptr) return juce::Result::fail("The settings store is unavailable.");
+    if (persistenceBlockedReason.isNotEmpty()) return juce::Result::fail(persistenceBlockedReason);
+    if (!protectSettingsBeforeSave()) return juce::Result::fail(saveStatusLabel.getTooltip());
+
+    // Keep the last committed routing/FX snapshot while live FX continue to
+    // report changes. On a fresh install there is no previous snapshot to use.
+    mic_daw::SettingsSnapshot snapshot;
+    const auto file = settings->getFile();
+    const auto read = file.exists() ? mic_daw::SettingsSnapshotCodec::read(file, snapshot)
+                                    : captureFullSettings(snapshot);
+    if (read.failed()) return read;
+    writeGlobalPreferences(snapshot.properties);
+    return writeCurrentSettings(snapshot);
+}
+
+juce::Result MainComponent::captureFullSettings(mic_daw::SettingsSnapshot& snapshot, bool capturePaused)
 {
     if (settings == nullptr)
         return juce::Result::fail(mic_daw::uiText("The settings store is unavailable."));
     snapshot.properties = settings->getAllProperties();
     snapshot.properties.set("lastPluginDirectory", lastPluginDirectory);
     snapshot.properties.set("vstSearchRoots", pluginSearchRoots.joinIntoString("\n"));
-    return engine.captureSettingsSnapshot(snapshot);
+    snapshot.properties.set("selectedPresetName", selectedPresetName);
+    snapshot.properties.set("presetModified", presetModified ? "1" : "0");
+    mic_daw::writeUiTheme(snapshot.properties, currentTheme);
+    return capturePaused ? engine.captureSettingsSnapshot(snapshot, true) : engine.capturePresetSnapshot(snapshot);
 }
 
 juce::Result MainComponent::writeCurrentSettings(const mic_daw::SettingsSnapshot& snapshot,
@@ -566,92 +689,236 @@ void MainComponent::finishSettingsFileOperation()
     settingsFileBusy = false;
     chooserBusy = false;
     if (!shuttingDown)
+    {
+        refreshPresets();
         updateFromEngine();
+    }
 }
 
-void MainComponent::chooseSettingsFile(bool saving)
+void MainComponent::refreshPresets(const juce::String& selected)
 {
-    if (chooserBusy || shuttingDown || settings == nullptr)
+    if (settings == nullptr) return;
+    mic_daw::FullPresetStore store(settings->getFile().getParentDirectory().getChildFile("presets"));
+    presetEntries = store.list();
+    presetBox.clear(juce::dontSendNotification);
+    for (std::size_t i = 0; i < presetEntries.size(); ++i)
+        presetBox.addItem(presetEntries[i].name, static_cast<int>(i + 1));
+    if (selected.isNotEmpty()) selectedPresetName = selected;
+    bool found = false;
+    for (std::size_t i = 0; i < presetEntries.size(); ++i)
+        if (presetEntries[i].name == selectedPresetName)
+        { presetBox.setSelectedId(static_cast<int>(i + 1), juce::dontSendNotification); found = true; }
+    if (!found && selectedPresetName.isNotEmpty())
+    {
+        selectedPresetName.clear(); presetModified = false;
+        autosave.changed(juce::Time::getMillisecondCounterHiRes());
+    }
+    if (presetModified) markSelectedPresetItem();
+}
+
+void MainComponent::markSelectedPresetItem()
+{
+    for (std::size_t i = 0; i < presetEntries.size(); ++i)
+    {
+        if (presetEntries[i].name != selectedPresetName) continue;
+        const int id = static_cast<int>(i + 1);
+        const auto showingSource = presetBox.getSelectedId() == id;
+        presetBox.changeItemText(id, selectedPresetName + " *");
+        // A dropdown choice may already be waiting for JUCE's async onChange.
+        if (showingSource) presetBox.setSelectedId(id, juce::dontSendNotification);
+        break;
+    }
+}
+
+void MainComponent::savePreset(bool updating, bool emptyChains)
+{
+    if (chooserBusy || shuttingDown || settings == nullptr) return;
+    if (updating)
+    {
+        const auto result = saveSelectedPreset();
+        if (result.failed()) showError("Could not save preset", result.getErrorMessage());
         return;
-    settingsFileBusy = true;
-    chooserBusy = true;
-    const auto generation = ++settingsFileGeneration;
-    updateFromEngine();
-    const auto initialFile = saving
-        ? settings->getFile().getSiblingFile("Mic FX Bridge.settings")
-        : settings->getFile().getParentDirectory();
-    fileChooser = std::make_unique<juce::FileChooser>(
-        saving ? mic_daw::uiText(u8"설정 저장", "Save settings")
-               : mic_daw::uiText(u8"설정 불러오기", "Load settings"),
-        initialFile, saving ? "*.settings" : "*.settings;*.bak;*.startup-backup");
-    fileChooser->launchAsync(
-        (saving ? juce::FileBrowserComponent::saveMode : juce::FileBrowserComponent::openMode)
-            | juce::FileBrowserComponent::canSelectFiles,
-        [safeThis = juce::Component::SafePointer<MainComponent>(this), saving, generation]
-        (const juce::FileChooser& chooser)
+    }
+    auto* dialog = new juce::AlertWindow(emptyChains ? "New preset" : "Save preset as",
+        emptyChains ? "Start with empty FX chains. Keep devices, outputs, buffers and gains. Current settings will be backed up."
+                    : "Save all devices, outputs, gains and FX chains. Autosave will not change this snapshot.",
+        juce::MessageBoxIconType::NoIcon);
+    dialog->setLookAndFeel(&lookAndFeel);
+    dialog->addTextEditor("name", {}, "Name");
+    dialog->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    dialog->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    chooserBusy = settingsFileBusy = true; updateFromEngine();
+    const auto safeThis = juce::Component::SafePointer<MainComponent>(this);
+    dialog->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, dialog, emptyChains](int choice)
+    {
+        if (safeThis == nullptr) return;
+        const auto name = dialog->getTextEditorContents("name").trim();
+        if (choice != 1) { safeThis->finishSettingsFileOperation(); return; }
+        auto create = [safeThis, name, emptyChains](LeaveChoice choice)
         {
-            if (safeThis == nullptr || safeThis->settingsFileGeneration != generation)
-                return;
-            const auto selected = chooser.getResult();
-            if (selected == juce::File{})
-            {
-                safeThis->finishSettingsFileOperation();
-                return;
-            }
-            if (!saving)
-            {
-                safeThis->confirmSettingsLoad(selected);
-                return;
-            }
-            const auto destination = selected.withFileExtension("settings");
-            const auto save = [safeThis, generation, destination]
-            {
-                if (safeThis == nullptr || safeThis->settingsFileGeneration != generation)
-                    return;
-                safeThis->observePluginChanges();
-                mic_daw::SettingsSnapshot snapshot;
-                auto result = safeThis->captureFullSettings(snapshot);
-                const auto canonical = safeThis->settings->getFile();
-                bool exported = false;
-                if (result.wasOk() && destination != canonical)
-                {
-                    result = mic_daw::SettingsSnapshotCodec::write(destination, snapshot);
-                    exported = result.wasOk();
-                }
-                if (result.wasOk())
-                    result = safeThis->writeCurrentSettings(snapshot);
-                safeThis->finishSettingsFileOperation();
-                if (result.failed())
-                {
-                    safeThis->autosave.retry(juce::Time::getMillisecondCounterHiRes());
-                    const auto title = exported ? mic_daw::uiText("File saved | current settings save failed")
-                                                : mic_daw::uiText("Could not save settings");
-                    safeThis->updateSaveStatus(title, result.getErrorMessage(), true);
-                    safeThis->showError(title, result.getErrorMessage());
-                    return;
-                }
-                safeThis->autosave.saved();
-                safeThis->updateSaveStatus(mic_daw::uiText("Saved | ") + destination.getFileName(),
-                                           destination.getFullPathName(), false);
-            };
-            if (!destination.exists())
-            {
-                save();
-                return;
-            }
-            juce::AlertWindow::showOkCancelBox(
-                juce::MessageBoxIconType::QuestionIcon, mic_daw::uiText("Replace settings file?"),
-                destination.getFullPathName(), mic_daw::uiText("Replace"), mic_daw::uiText("Cancel"), safeThis.getComponent(),
-                juce::ModalCallbackFunction::create([safeThis, generation, save](int choice)
-                {
-                    if (safeThis == nullptr || safeThis->settingsFileGeneration != generation)
-                        return;
-                    if (choice == 1)
-                        save();
-                    else
-                        safeThis->finishSettingsFileOperation();
-                }));
+            if (safeThis == nullptr) return;
+            auto result = choice == LeaveChoice::save ? safeThis->saveSelectedPreset() : juce::Result::ok();
+            if (result.wasOk()) result = safeThis->createPreset(name, emptyChains, choice == LeaveChoice::discard);
+            safeThis->finishSettingsFileOperation();
+            if (result.failed()) safeThis->showError("Could not save preset", result.getErrorMessage());
+        };
+        if (emptyChains) safeThis->confirmPresetLeave("creating a new preset", std::move(create));
+        else create(LeaveChoice::clean);
+    }), true);
+}
+
+juce::Result MainComponent::createPreset(const juce::String& name, bool emptyChains, bool discardUnsaved)
+{
+    if (settings == nullptr || persistenceBlockedReason.isNotEmpty())
+        return juce::Result::fail("The settings store is unavailable.");
+    if (!mic_daw::FullPresetStore::validName(name))
+        return juce::Result::fail("Use 1-64 letters, numbers, spaces, - or _ for the preset name.");
+    closePluginBrowser(); closePluginEditor(); observePluginChanges();
+    mic_daw::SettingsSnapshot snapshot;
+    const auto capturedRevision = engine.getPluginChangeRevision();
+    auto result = captureFullSettings(snapshot);
+    if (result.failed()) return result;
+    if (emptyChains)
+    {
+        if (!discardUnsaved && selectedPresetName.isNotEmpty()
+            && engine.getPluginChangeRevision() != capturedRevision)
+        {
+            observePluginChanges(); settingsChanged();
+            return juce::Result::fail("The current FX changed while creating a preset. Current preset kept. Save it again, or choose No.");
+        }
+        mic_daw::DecodedSettingsSnapshot decoded;
+        result = mic_daw::SettingsSnapshotCodec::decode(snapshot, decoded);
+        if (result.failed()) return result;
+        for (auto& chain : decoded.graph.chains) chain.preset.slots.clear();
+        snapshot.properties.set("routingGraph", mic_daw::encodeRoutingGraph(decoded.graph));
+        return applyPresetSnapshot(std::move(snapshot), name, true, discardUnsaved ? LeaveChoice::discard : LeaveChoice::clean);
+    }
+    result = mic_daw::FullPresetStore(settings->getFile().getParentDirectory().getChildFile("presets")).create(name, snapshot);
+    if (result.wasOk()) presetSaved(name, capturedRevision, snapshot);
+    return result;
+}
+
+void MainComponent::presetSaved(const juce::String& name, std::uint64_t capturedRevision, const mic_daw::SettingsSnapshot& snapshot)
+{
+    // The snapshot may already be older than the running plugin after capture
+    // resumes. Never acknowledge a notification that its bytes may not contain.
+    observedPluginRevision = capturedRevision;
+    engine.rememberNamedFx(snapshot, capturedRevision);
+    presetModified = engine.getPluginChangeRevision() != capturedRevision;
+    refreshPresets(name);
+    autosave.changed(juce::Time::getMillisecondCounterHiRes());
+    updateSaveStatus(presetModified ? "Preset saved | newer changes pending" : "Preset saved | " + name,
+        "Current settings autosave separately; named presets change only when explicitly saved. Newer FX changes remain unsaved to this preset.", false);
+    updateFromEngine();
+}
+
+juce::Result MainComponent::saveSelectedPreset()
+{
+    if (settings == nullptr || persistenceBlockedReason.isNotEmpty()) return juce::Result::fail("The settings store is unavailable.");
+    const auto found = std::find_if(presetEntries.begin(), presetEntries.end(),
+        [this](const auto& entry) { return entry.name == selectedPresetName; });
+    if (found == presetEntries.end()) return juce::Result::fail("Select an existing preset or save a new preset.");
+    const auto entry = *found;
+    mic_daw::RestoreProgress progress("Saving preset", this);
+    progress.update("Saving " + entry.name, 0, 0);
+    closePluginEditor(); observePluginChanges();
+    mic_daw::SettingsSnapshot snapshot;
+    const auto capturedRevision = engine.getPluginChangeRevision();
+    auto result = captureFullSettings(snapshot);
+    if (result.wasOk())
+        result = mic_daw::FullPresetStore(settings->getFile().getParentDirectory().getChildFile("presets")).update(entry, snapshot);
+    if (result.wasOk()) presetSaved(entry.name, capturedRevision, snapshot);
+    return result;
+}
+
+void MainComponent::showPresetActions()
+{
+    if (chooserBusy || shuttingDown || settings == nullptr) return;
+    juce::PopupMenu menu;
+    menu.addItem(2, "New preset...");
+    menu.addItem(1, "Save As...");
+    menu.addSeparator();
+    menu.addItem(3, "Rename...", selectedPresetName.isNotEmpty());
+    menu.addItem(4, "Delete...", selectedPresetName.isNotEmpty());
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&loadButton),
+        [safeThis = juce::Component::SafePointer<MainComponent>(this)](int choice)
+        {
+            if (safeThis == nullptr) return;
+            if (choice == 1) safeThis->savePreset(false);
+            else if (choice == 2) safeThis->savePreset(false, true);
+            else if (choice == 3) safeThis->renamePreset();
+            else if (choice == 4) safeThis->deletePreset();
         });
+}
+
+void MainComponent::renamePreset()
+{
+    if (chooserBusy || shuttingDown || settings == nullptr || selectedPresetName.isEmpty()) return;
+    const auto found = std::find_if(presetEntries.begin(), presetEntries.end(),
+        [this](const auto& entry) { return entry.name == selectedPresetName; });
+    if (found == presetEntries.end()) return;
+    const auto entry = *found;
+    auto* dialog = new juce::AlertWindow("Rename preset", "Rename the saved preset. Current settings and unsaved changes are kept.", juce::MessageBoxIconType::NoIcon);
+    dialog->setLookAndFeel(&lookAndFeel); dialog->addTextEditor("name", entry.name, "Name");
+    dialog->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey)); dialog->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    chooserBusy = settingsFileBusy = true; updateFromEngine();
+    dialog->enterModalState(true, juce::ModalCallbackFunction::create(
+        [safeThis = juce::Component::SafePointer<MainComponent>(this), dialog, entry](int choice)
+        {
+            if (safeThis == nullptr) return;
+            const auto name = dialog->getTextEditorContents("name").trim();
+            if (choice == 1)
+            {
+                const auto result = mic_daw::FullPresetStore(safeThis->settings->getFile().getParentDirectory().getChildFile("presets")).rename(entry, name);
+                if (result.failed()) safeThis->showError("Could not rename preset", result.getErrorMessage());
+                else { safeThis->selectedPresetName = name; safeThis->autosave.changed(juce::Time::getMillisecondCounterHiRes()); }
+            }
+            safeThis->finishSettingsFileOperation();
+        }), true);
+}
+
+void MainComponent::deletePreset()
+{
+    if (chooserBusy || shuttingDown || settings == nullptr || selectedPresetName.isEmpty()) return;
+    const auto found = std::find_if(presetEntries.begin(), presetEntries.end(),
+        [this](const auto& entry) { return entry.name == selectedPresetName; });
+    if (found == presetEntries.end()) return;
+    const auto entry = *found;
+    chooserBusy = settingsFileBusy = true; updateFromEngine();
+    juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::QuestionIcon, "Delete preset?",
+        "Delete '" + entry.name + "'? Current settings and FX chains are kept. The preset file is archived for recovery.",
+        "Delete", "Cancel", this, juce::ModalCallbackFunction::create(
+            [safeThis = juce::Component::SafePointer<MainComponent>(this), entry](int choice)
+            {
+                if (safeThis == nullptr) return;
+                if (choice == 1)
+                {
+                    const auto result = mic_daw::FullPresetStore(safeThis->settings->getFile().getParentDirectory().getChildFile("presets")).remove(entry);
+                    if (result.failed()) safeThis->showError("Could not delete preset", result.getErrorMessage());
+                    else
+                    {
+                        safeThis->selectedPresetName.clear(); safeThis->presetModified = false;
+                        safeThis->autosave.changed(juce::Time::getMillisecondCounterHiRes());
+                    }
+                }
+                safeThis->finishSettingsFileOperation();
+            }));
+}
+
+void MainComponent::loadPreset()
+{
+    if (chooserBusy || shuttingDown || settings == nullptr) return;
+    const int index = presetBox.getSelectedId() - 1;
+    if (!juce::isPositiveAndBelow(index, static_cast<int>(presetEntries.size()))) return;
+    const auto entry = presetEntries[static_cast<std::size_t>(index)];
+    // The combo requests a change; selection commits only after a successful load.
+    refreshPresets();
+    if (entry.name == selectedPresetName && !presetModified
+        && engine.getPluginChangeRevision() == observedPluginRevision) return;
+    settingsFileBusy = chooserBusy = true;
+    ++settingsFileGeneration;
+    updateFromEngine();
+    confirmSettingsLoad(entry.file);
 }
 
 juce::Result MainComponent::preserveSettingsBeforeLoad()
@@ -684,7 +951,7 @@ juce::Result MainComponent::preserveSettingsBeforeLoad()
 void MainComponent::confirmSettingsLoad(const juce::File& file)
 {
     mic_daw::SettingsSnapshot snapshot;
-    const auto decoded = mic_daw::SettingsSnapshotCodec::read(file, snapshot);
+    const auto decoded = mic_daw::SettingsSnapshotCodec::read(file, snapshot, mic_daw::SettingsScope::namedPreset);
     if (decoded.failed())
     {
         finishSettingsFileOperation();
@@ -692,51 +959,200 @@ void MainComponent::confirmSettingsLoad(const juce::File& file)
         showError(mic_daw::uiText("Could not load settings"), decoded.getErrorMessage());
         return;
     }
+    snapshot.properties.set("selectedPresetName", file.getFileNameWithoutExtension().substring(7));
+    snapshot.properties.set("presetModified", "0");
+    const auto name = file.getFileNameWithoutExtension().substring(7);
+    confirmPresetLeave("switching", [safeThis = juce::Component::SafePointer<MainComponent>(this),
+        file, name, snapshot = std::move(snapshot)](LeaveChoice choice) mutable
+    {
+        if (safeThis == nullptr) return;
+        // Reselecting the modified current preset can revert it. After Yes,
+        // reload its newly saved bytes rather than the pre-question snapshot.
+        auto result = juce::Result::ok();
+        if (name == safeThis->selectedPresetName && choice == LeaveChoice::save)
+        {
+            result = safeThis->saveSelectedPreset();
+            if (result.wasOk()) result = mic_daw::SettingsSnapshotCodec::read(file, snapshot, mic_daw::SettingsScope::namedPreset);
+            choice = LeaveChoice::clean;
+        }
+        if (result.wasOk()) result = safeThis->applyPresetSnapshot(std::move(snapshot), name, false, choice);
+        safeThis->finishSettingsFileOperation();
+        if (result.failed())
+        {
+            safeThis->updateSaveStatus("Load failed | current settings kept", result.getErrorMessage(), true);
+            safeThis->showError("Could not load settings", result.getErrorMessage());
+        }
+    });
+}
+
+bool MainComponent::matchesSavedPreset(bool capturePaused, std::uint64_t& verifiedRevision)
+{
+    const auto found = std::find_if(presetEntries.begin(), presetEntries.end(),
+        [this](const auto& entry) { return entry.name == selectedPresetName; });
+    mic_daw::SettingsSnapshot named;
+    if (found == presetEntries.end() || mic_daw::SettingsSnapshotCodec::read(found->file, named,
+            mic_daw::SettingsScope::namedPreset).failed()) return false;
+    // A state read may itself emit a notification. Re-read once if it raced
+    // the capture so a change reported after returning the old bytes is seen.
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const auto before = engine.getCurrentPluginStateRevision();
+        const auto reads = engine.getStateReadNotifications();
+        mic_daw::SettingsSnapshot current;
+        auto captured = engine.captureSettingsSnapshot(current, capturePaused, true);
+        if (captured.failed() && !capturePaused) captured = engine.capturePresetSnapshot(current, true);
+        if (captured.failed() || !mic_daw::SettingsSnapshotCodec::sameNamedContents(current, named)) return false;
+        verifiedRevision = engine.getCurrentPluginStateRevision();
+        if (before == verifiedRevision) return true;
+        if (pass == 1 && verifiedRevision - before == engine.getStateReadNotifications() - reads) return true;
+    }
+    return false;
+}
+
+void MainComponent::verifyPendingPresetEdit()
+{
+    if (!presetModified) return;
+    std::uint64_t verified = 0;
+    if (matchesSavedPreset(false, verified))
+    {
+        const auto revision = engine.getPluginChangeRevision();
+        if (engine.getCurrentPluginStateRevision() != verified) return;
+        observedPluginRevision = revision;
+        presetModified = false;
+        refreshPresets();
+    }
+}
+
+void MainComponent::confirmPresetLeave(const juce::String& action, std::function<void(LeaveChoice)> proceed)
+{
+    closePluginBrowser(); closePluginEditor(); observePluginChanges();
+    verifyPendingPresetEdit();
+    if (selectedPresetName.isEmpty() || !presetModified) { proceed(LeaveChoice::clean); return; }
     const auto generation = settingsFileGeneration;
-    juce::AlertWindow::showOkCancelBox(
-        juce::MessageBoxIconType::QuestionIcon, mic_daw::uiText("Load settings?"),
-        file.getFileName() + mic_daw::uiText("\nReplace devices and the entire FX chain? "
-            "These settings will also be used at the next launch. Previous files will be backed up."),
-        mic_daw::uiText("Load"), mic_daw::uiText("Cancel"), this,
-        juce::ModalCallbackFunction::create(
-            [safeThis = juce::Component::SafePointer<MainComponent>(this), generation, file,
-             snapshot = std::move(snapshot)](int choice)
+    const auto options = juce::MessageBoxOptions().withIconType(juce::MessageBoxIconType::QuestionIcon)
+        .withTitle("Save preset before " + action + "?")
+        .withMessage("Save changes to '" + selectedPresetName + "' before " + action + "?\n"
+            "Yes saves this preset. No keeps its saved version. Previous current settings will be backed up.")
+        .withButton("Yes").withButton("No").withButton("Cancel");
+    presentPresetExitPrompt(options, [safeThis = juce::Component::SafePointer<MainComponent>(this),
+        generation, proceed = std::move(proceed)](int choice) mutable
+    {
+        if (safeThis == nullptr || safeThis->settingsFileGeneration != generation) return;
+        if (choice != 1 && choice != 2) { safeThis->finishSettingsFileOperation(); return; }
+        proceed(choice == 1 ? LeaveChoice::save : LeaveChoice::discard);
+    });
+}
+juce::Result MainComponent::applyPresetSnapshot(mic_daw::SettingsSnapshot snapshot, const juce::String& name, bool createNew, LeaveChoice choice)
+{
+    mic_daw::RestoreProgress progress("Loading preset", this);
+    progress.update("Preparing " + name, 0, 0);
+    auto sourceRevision = engine.getCurrentPluginStateRevision();
+    closePluginBrowser(); closePluginEditor(); observePluginChanges();
+    const bool protectSource = choice != LeaveChoice::discard && selectedPresetName.isNotEmpty();
+    if (choice == LeaveChoice::save && persistenceBlockedReason.isNotEmpty()) return juce::Result::fail(persistenceBlockedReason);
+    if (choice == LeaveChoice::clean && protectSource && presetModified)
+        return juce::Result::fail("The current preset has newer unsaved changes. Current preset kept. Save it again, or choose No.");
+    writeGlobalPreferences(snapshot.properties);
+    snapshot.properties.set("selectedPresetName", name);
+    snapshot.properties.set("presetModified", "0");
+    mic_daw::SettingsSnapshot checkpoint;
+    bool createdName = false;
+    const auto checkSource = [this, protectSource, &sourceRevision]
+    {
+        if (!protectSource || engine.getCurrentPluginStateRevision() == sourceRevision) return juce::Result::ok();
+        if (matchesSavedPreset(true, sourceRevision)) return juce::Result::ok();
+        observePluginChanges(); settingsChanged();
+        return juce::Result::fail("The current FX changed while switching. Current preset kept. Save it again, or choose No to switch.");
+    };
+    auto result = engine.applySettingsSnapshot(snapshot, [this, &snapshot, &name, createNew, choice, &sourceRevision, &checkpoint, &createdName, &checkSource]
+    {
+        // Stage the target first, then checkpoint the old graph with capture
+        // drained. Preserve the durable-write-before-publish contract.
+        auto saved = juce::Result::ok();
+        const auto capturedRevision = engine.getPluginChangeRevision();
+        if (choice == LeaveChoice::save) sourceRevision = engine.getCurrentPluginStateRevision();
+        else saved = checkSource();
+        if (saved.failed()) return saved;
+        if (persistenceBlockedReason.isEmpty())
+        {
+            saved = captureFullSettings(checkpoint, true);
+            if (saved.wasOk() && choice == LeaveChoice::save)
             {
-                if (safeThis == nullptr || safeThis->settingsFileGeneration != generation)
-                    return;
-                if (choice != 1)
+                // The requested target is staged and the old capture callback is
+                // drained. Save the source as part of this switch transaction.
+                const auto found = std::find_if(presetEntries.begin(), presetEntries.end(),
+                    [this](const auto& entry) { return entry.name == selectedPresetName; });
+                if (found == presetEntries.end()) return juce::Result::fail("The source preset is unavailable.");
+                mic_daw::FullPresetStore store(found->file.getParentDirectory());
+                saved = store.update(*found, checkpoint);
+                if (saved.wasOk())
                 {
-                    safeThis->finishSettingsFileOperation();
-                    return;
+                    engine.rememberNamedFx(checkpoint, capturedRevision);
+                    checkpoint.properties.set("presetModified", "0");
                 }
-                // Destroy editors before their owning plugin instances can be retired.
-                safeThis->closePluginEditor();
-                auto result = safeThis->engine.applySettingsSnapshot(snapshot, [safeThis, &snapshot]
-                {
-                    const auto preserved = safeThis->preserveSettingsBeforeLoad();
-                    return preserved.failed() ? preserved : safeThis->writeCurrentSettings(snapshot, true);
-                });
-                safeThis->finishSettingsFileOperation();
-                if (result.failed())
-                {
-                    safeThis->updateSaveStatus(mic_daw::uiText("Load failed | current settings kept"), result.getErrorMessage(), true);
-                    safeThis->showError(mic_daw::uiText("Could not load settings"), result.getErrorMessage());
-                    return;
-                }
-                safeThis->persistenceBlockedReason.clear();
-                safeThis->startupSettingsProtected = true;
-                safeThis->lastPluginDirectory = safeThis->settings->getValue("lastPluginDirectory");
-                safeThis->pluginSearchRoots = juce::StringArray::fromLines(
-                    safeThis->settings->getValue("vstSearchRoots"));
-                safeThis->pluginSearchRoots.trim();
-                safeThis->pluginSearchRoots.removeEmptyStrings();
-                safeThis->pluginSearchRoots.removeDuplicates(true);
-                safeThis->observedPluginRevision = safeThis->engine.getPluginChangeRevision();
-                safeThis->autosave.saved();
-                safeThis->updateDeviceMenus();
-                safeThis->updateFromEngine();
-                safeThis->updateSaveStatus(mic_daw::uiText("Loaded | ") + file.getFileName(), file.getFullPathName(), false);
-            }));
+            }
+            if (saved.wasOk()) saved = checkSource();
+            if (saved.wasOk()) saved = writeCurrentSettings(checkpoint);
+            if (saved.failed()) return saved;
+        }
+        saved = preserveSettingsBeforeLoad();
+        if (saved.failed()) return saved;
+        saved = checkSource();
+        if (saved.failed()) return saved;
+        mic_daw::FullPresetStore store(settings->getFile().getParentDirectory().getChildFile("presets"));
+        if (createNew)
+        {
+            saved = store.create(name, snapshot);
+            if (saved.failed()) return saved;
+            createdName = true;
+        }
+        saved = writeCurrentSettings(snapshot, true);
+        if (saved.failed() && createNew)
+        {
+            const auto rollback = store.remove({ name, settings->getFile().getParentDirectory()
+                .getChildFile("presets").getChildFile("preset-" + name + ".settings") });
+            if (rollback.failed()) return juce::Result::fail(saved.getErrorMessage()
+                + " The new preset could not be archived: " + rollback.getErrorMessage());
+        }
+        return saved;
+    }, [this, &checkpoint, &createdName, &name, &checkSource]
+    {
+        // This runs after target disk writes and after the old devices close,
+        // immediately before the engine swaps graphs. No slow work follows a
+        // successful revision check. A veto must undo the durable target first.
+        const auto checked = checkSource();
+        if (checked.wasOk()) return checked;
+        auto restored = checkpoint;
+        const auto captured = engine.captureSettingsSnapshot(restored, true);
+        if (captured.failed()) restored = checkpoint;
+        restored.properties.set("bridgeEnabled", checkpoint.properties["bridgeEnabled"]);
+        restored.properties.set("presetModified", "1");
+        const auto rollback = writeCurrentSettings(restored, true);
+        auto detail = checked.getErrorMessage();
+        if (rollback.failed()) detail += " Canonical rollback failed; preserve settings-recovery before restarting: " + rollback.getErrorMessage();
+        if (createdName)
+        {
+            mic_daw::FullPresetStore store(settings->getFile().getParentDirectory().getChildFile("presets"));
+            const auto archived = store.remove({ name, settings->getFile().getParentDirectory()
+                .getChildFile("presets").getChildFile("preset-" + name + ".settings") });
+            if (archived.failed()) detail += " New preset archival failed: " + archived.getErrorMessage();
+        }
+        return juce::Result::fail(detail);
+    }, [&progress](const auto& stage, int done, int total) { progress.update(stage, done, total); });
+    if (result.failed()) return result;
+    persistenceBlockedReason.clear();
+    startupSettingsProtected = true;
+    lastPluginDirectory = settings->getValue("lastPluginDirectory");
+    pluginSearchRoots = juce::StringArray::fromLines(settings->getValue("vstSearchRoots"));
+    pluginSearchRoots.trim(); pluginSearchRoots.removeEmptyStrings(); pluginSearchRoots.removeDuplicates(true);
+    observedPluginRevision = engine.getPluginChangeRevision();
+    autosave.saved(); globalPreferenceSave.saved(); presetModified = false;
+    engine.rememberNamedFx(snapshot, observedPluginRevision);
+    refreshPresets(name);
+    for (auto& card : endpointCards) card->resetPresentation();
+    updateFromEngine();
+    updateSaveStatus("Loaded | " + name, "Current settings autosave separately from this preset.", false);
+    return juce::Result::ok();
 }
 
 juce::File MainComponent::getLastPluginDirectory() const
@@ -781,88 +1197,91 @@ void MainComponent::configureControls()
 {
     lookAndFeel.setDefaultSansSerifTypefaceName(
         mic_daw::uiText(u8"Malgun Gothic", "Segoe UI"));
-    lookAndFeel.setColour(juce::ResizableWindow::backgroundColourId, juce::Colour(0xff0c1119));
-    lookAndFeel.setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff192230));
-    lookAndFeel.setColour(juce::ComboBox::outlineColourId, juce::Colour(0xff354258));
-    lookAndFeel.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff27364a));
-    lookAndFeel.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff2f80ed));
-    lookAndFeel.setColour(juce::ToggleButton::textColourId, juce::Colour(0xffe8edf5));
-    lookAndFeel.setColour(juce::GroupComponent::outlineColourId, juce::Colour(0xff2b3546));
-    lookAndFeel.setColour(juce::GroupComponent::textColourId, juce::Colour(0xff90a7c7));
+    mic_daw::applyUiTheme(lookAndFeel, currentTheme);
 
     titleLabel.setText("Mic FX Bridge", juce::dontSendNotification);
+    chainBox.setTooltip("Edit the selected chain. Outputs sharing it hear all changes.");
+    chainBox.setComponentID("chain-select");
+    addChainButton.setComponentID("chain-add");
+    duplicateChainButton.setComponentID("chain-duplicate");
+    removeChainButton.setComponentID("chain-remove");
+    duplicateChainButton.setTooltip("Create a separate copy with independent FX settings.");
+    removeChainButton.setTooltip("Reassign this chain's outputs before removing it.");
     titleLabel.setFont(juce::Font(juce::FontOptions(28.0f, juce::Font::bold)));
-    titleLabel.setColour(juce::Label::textColourId, juce::Colour(0xfff3f6fb));
 
-    inputDeviceLabel.setJustificationType(juce::Justification::centredLeft);
-    inputChannelLabel.setJustificationType(juce::Justification::centredLeft);
-    outputDeviceLabel.setJustificationType(juce::Justification::centredLeft);
-    inputMeterLabel.setJustificationType(juce::Justification::centred);
-    outputMeterLabel.setJustificationType(juce::Justification::centred);
-    for (auto* label : { &inputRmsLabel, &outputRmsLabel })
-    {
-        label->setJustificationType(juce::Justification::centredRight);
-        label->setColour(juce::Label::textColourId, juce::Colour(0xffc1d9ed));
-        label->setFont(juce::Font(juce::FontOptions(11.0f)));
-        label->setMinimumHorizontalScale(1.0f);
-    }
-    inputMeterLabel.setTooltip(mic_daw::uiText(
-        u8"PK: 최대 샘플 피크 / RMS: 최근 약 300 ms의 평균 레벨. 단위: dBFS.",
-        "PK: maximum sample peak / RMS: average level over about 300 ms. Units: dBFS."));
-    outputMeterLabel.setTooltip(inputMeterLabel.getTooltip());
-    inputRmsLabel.setTooltip(mic_daw::uiText(
-        u8"선택한 입력 채널의 보정·효과 처리 전 레벨입니다.",
-        "Selected input channel level before effects."));
-    outputRmsLabel.setTooltip(mic_daw::uiText(
-        u8"보정·효과 처리 후 출력 레벨입니다. Windows와 외부 앱의 음량은 포함하지 않습니다.",
-        "Output level after effects. Windows and external-app volume are not included."));
-    styleSectionLabel(inputStatusLabel);
-    styleSectionLabel(outputStatusLabel);
     styleSectionLabel(driftLabel);
+    driftLabel.setTooltip(mic_daw::uiText("FX latency sums the reported delay of active, processing-ready plugins. "
+        "Inactive plugins add zero. Native Bypass may retain delay. Capture peak includes input conversion and FX; "
+        "it excludes independent output callbacks. These processing times are not CPU utilisation or measured end-to-end latency."));
     styleSectionLabel(saveStatusLabel);
     saveStatusLabel.setFont(juce::Font(juce::FontOptions(12.0f)));
     browsePluginsButton.setTooltip(mic_daw::uiText(
         u8"설치 폴더에서 VST 파일을 찾고 이름이나 경로로 검색합니다.",
         "Find VST files in installation folders and search by name or path."));
-    saveButton.setTooltip(mic_daw::uiText("Save devices and all FX settings to a file."));
-    loadButton.setTooltip(mic_daw::uiText("Load all settings from a file and use them at the next launch."));
+    saveButton.setTooltip("Save current settings to the selected preset, or create a preset when none is selected.");
+    loadButton.setTooltip("New preset, Save As, Rename or Delete. Chain edits autosave in current settings.");
     retryButton.setTooltip(mic_daw::uiText("Close and reopen the selected input and output devices."));
     refreshButton.setTooltip(mic_daw::uiText("Update the available input and output device lists."));
-    inputChannelBox.addItem(mic_daw::uiText(u8"입력 1 → mono", "Input 1 -> mono"), 1);
-    inputChannelBox.addItem(mic_daw::uiText(u8"입력 2 → mono", "Input 2 -> mono"), 2);
-    inputChannelBox.addItem(mic_daw::uiText(u8"입력 1/2 stereo", "Inputs 1/2 stereo"), 3);
-
     logView.setMultiLine(true);
     logView.setReadOnly(true);
     logView.setScrollbarsShown(true);
     logView.setCaretVisible(false);
-    logView.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff111722));
-    logView.setColour(juce::TextEditor::outlineColourId, juce::Colour(0xff2b3546));
-    logView.setColour(juce::TextEditor::textColourId, juce::Colour(0xffb9c6d8));
     logView.setFont(juce::Font(juce::FontOptions(14.0f).withName(
         mic_daw::uiText(u8"Malgun Gothic", "Segoe UI"))));
 
-    rackViewport.setViewedComponent(&rackContent, false);
-    rackViewport.setScrollBarsShown(true, false, true, false);
-
-    const std::initializer_list<juce::Component*> components {
-        &titleLabel, &bridgeToggle, &autoRecoverToggle,
-        &retryButton, &refreshButton,
-        &inputGroup, &inputDeviceLabel, &inputDeviceBox, &inputChannelLabel,
-        &inputChannelBox, &inputStatusLabel, &inputMeterLabel, &inputMeter, &inputRmsLabel,
-        &outputGroup, &outputDeviceLabel, &outputDeviceBox, &outputStatusLabel,
-        &outputMeterLabel, &outputMeter, &outputRmsLabel,
-        &pluginGroup, &browsePluginsButton, &saveButton, &saveStatusLabel, &rackViewport,
-        &loadButton,
-        &diagnosticsGroup, &driftLabel, &logView
+    rackContent.setComponentID("fx-rack");
+    themeBox.setComponentID("theme-select");
+    themeBox.addItem("Dark", 1); themeBox.addItem("Light", 2);
+    themeBox.setTooltip("Appearance is remembered across presets and restarts.");
+    themeBox.onChange = [this]
+    {
+        if (updatingControls) return;
+        applyTheme(themeBox.getSelectedId() == 2 ? mic_daw::UiTheme::light : mic_daw::UiTheme::dark);
+        settingsChanged(false);
+    };
+    dspRateBox.setComponentID("dsp-rate");
+    retryButton.setComponentID("reconnect-audio"); refreshButton.setComponentID("refresh-devices");
+    bridgeToggle.setComponentID("run-bridge"); autoRecoverToggle.setComponentID("auto-recover");
+    for (int rate : mic_daw::dspSampleRates)
+        dspRateBox.addItem(juce::String(rate / 1000.0, rate % 1000 == 0 ? 0 : 1) + " kHz", rate);
+    dspRateBox.setTooltip("One processing rate for every FX chain. Devices use their own rates; conversion is applied when needed. Changing this briefly pauses audio.");
+    dspRateBox.onChange = [this]
+    {
+        if (updatingControls || dspRateBox.getSelectedId() <= 0) return;
+        const bool wasRunning = engine.isBridgeEnabled();
+        const auto result = engine.setDspSampleRate(dspRateBox.getSelectedId());
+        displayedDspRate = 0;
+        if (result.failed()) showError("DSP sample rate", result.getErrorMessage());
+        if (result.wasOk() || wasRunning != engine.isBridgeEnabled()) settingsChanged(false);
+        updateFromEngine();
     };
 
-    for (auto* component : components)
+    for (auto* component : std::initializer_list<juce::Component*> { &titleLabel, &bridgeToggle, &autoRecoverToggle,
+        &retryButton, &refreshButton, &presetLabel, &presetBox, &saveButton, &loadButton, &saveStatusLabel, &bodyViewport, &themeLabel, &themeBox,
+        &dspRateLabel, &dspRateBox })
         addAndMakeVisible(component);
+    bodyViewport.setViewedComponent(&bodyContent, false);
+    bodyViewport.setScrollBarsShown(true, false);
+    bodyViewport.setComponentID("console-scroll");
+    bodyContent.setComponentID("console-body");
+    for (auto* component : std::initializer_list<juce::Component*> { &pluginGroup, &browsePluginsButton, &rackContent,
+        &chainBox, &addChainButton, &duplicateChainButton, &renameChainButton, &removeChainButton,
+        &diagnosticsGroup, &driftLabel, &logView }) bodyContent.addAndMakeVisible(component);
+    for (int i = 0; i < 4; ++i)
+    {
+        endpointCards[static_cast<std::size_t>(i)] = std::make_unique<mic_daw::EndpointCard>(engine, i - 1,
+            [this] { settingsChanged(); updateFromEngine(); }, [this](const juce::String& text) { showError("Audio settings", text); });
+        bodyContent.addAndMakeVisible(endpointCards[static_cast<std::size_t>(i)].get());
+    }
+    presetBox.setComponentID("preset-select"); saveButton.setComponentID("preset-save"); loadButton.setComponentID("preset-actions");
+    presetBox.setTextWhenNothingSelected("Current settings (autosaved)");
+    presetBox.setTooltip("Switch devices, routes, gains and FX. Theme, DSP rate, Run bridge and Auto-recover keep their current values.");
+    presetBox.onChange = [this] { if (!updatingControls) loadPreset(); };
 
     for (int slotIndex = 0; slotIndex < AudioEngine::kMaxPluginSlots; ++slotIndex)
     {
         auto row = std::make_unique<FxSlotRow>(slotIndex);
+        row->setComponentID("fx-slot-" + juce::String(slotIndex + 1));
         row->onLoad = [this](int index) { choosePlugin(index); };
         row->onEdit = [this](int index) { showPluginEditor(index); };
         row->onRemove = [this](int index) { removePlugin(index); };
@@ -871,6 +1290,7 @@ void MainComponent::configureControls()
         {
             setPluginBypassed(index, bypassed);
         };
+        row->onActive = [this](int index, bool active) { setPluginActive(index, active); };
 
         rackContent.addAndMakeVisible(row.get());
         fxRows[static_cast<std::size_t>(slotIndex)] = std::move(row);
@@ -881,7 +1301,7 @@ void MainComponent::configureControls()
         if (!updatingControls)
         {
             engine.setBridgeEnabled(bridgeToggle.getToggleState());
-            settingsChanged();
+            settingsChanged(false);
         }
     };
     autoRecoverToggle.onClick = [this]
@@ -889,31 +1309,7 @@ void MainComponent::configureControls()
         if (!updatingControls)
         {
             engine.setAutoRecover(autoRecoverToggle.getToggleState());
-            settingsChanged();
-        }
-    };
-    inputDeviceBox.onChange = [this]
-    {
-        if (!updatingControls)
-        {
-            engine.setInputDevice(inputDeviceBox.getText());
-            settingsChanged();
-        }
-    };
-    outputDeviceBox.onChange = [this]
-    {
-        if (!updatingControls)
-        {
-            engine.setOutputDevice(outputDeviceBox.getText());
-            settingsChanged();
-        }
-    };
-    inputChannelBox.onChange = [this]
-    {
-        if (!updatingControls)
-        {
-            engine.setInputChannelMode(inputChannelBox.getSelectedId() - 1);
-            settingsChanged();
+            settingsChanged(false);
         }
     };
     retryButton.onClick = [this] { engine.retryNow(); };
@@ -926,97 +1322,141 @@ void MainComponent::configureControls()
     {
         choosePlugin(static_cast<int>(engine.getPluginSlots().size()));
     };
-    saveButton.onClick = [this] { chooseSettingsFile(true); };
-    loadButton.onClick = [this] { chooseSettingsFile(false); };
+    chainBox.onChange = [this]
+    {
+        if (updatingControls || chooserBusy) return;
+        const auto index = chainBox.getSelectedId() - 1;
+        if (!juce::isPositiveAndBelow(index, displayedChainIds.size())) return;
+        closePluginBrowser(); closePluginEditor();
+        renderedSelectedChain.clear();
+        const auto selected = engine.selectChain(displayedChainIds[index]);
+        if (selected.failed()) showError("FX chain", selected.getErrorMessage());
+        else settingsChanged();
+        updateFromEngine();
+    };
+    addChainButton.onClick = [this]
+    {
+        closePluginBrowser(); closePluginEditor();
+        acceptChainEdit(engine.addChain("Chain " + juce::String(static_cast<int>(engine.getChains().size()) + 1)));
+    };
+    addChainButton.setTooltip(mic_daw::uiText("Store up to ") + juce::String(AudioEngine::kMaxChains)
+        + mic_daw::uiText(" FX chains. Only chains selected by enabled, healthy outputs process audio."));
+    duplicateChainButton.onClick = [this]
+    {
+        closePluginBrowser(); closePluginEditor();
+        acceptChainEdit(engine.duplicateChain(engine.getSelectedChainId(), chainBox.getText() + " copy"));
+    };
+    renameChainButton.onClick = [this] { renameSelectedChain(); };
+    removeChainButton.onClick = [this]
+    {
+        closePluginBrowser(); closePluginEditor();
+        acceptChainEdit(engine.removeChain(engine.getSelectedChainId()));
+    };
+    saveButton.onClick = [this] { savePreset(selectedPresetName.isNotEmpty()); };
+    loadButton.onClick = [this] { showPresetActions(); };
 }
 
 void MainComponent::paint(juce::Graphics& graphics)
 {
-    juce::ColourGradient background(juce::Colour(0xff111a27), 0.0f, 0.0f,
-                                    juce::Colour(0xff080c12), 0.0f,
-                                    static_cast<float>(getHeight()), false);
-    graphics.setGradientFill(background);
-    graphics.fillAll();
+    graphics.fillAll(findColour(mic_daw::themeBackgroundColourId));
+}
 
-    graphics.setColour(juce::Colour(0x202f80ed));
-    graphics.fillEllipse(static_cast<float>(getWidth() - 260), -120.0f, 380.0f, 280.0f);
+void MainComponent::applyTheme(mic_daw::UiTheme theme)
+{
+    currentTheme = theme;
+    mic_daw::applyUiTheme(lookAndFeel, theme);
+    themeBox.setSelectedId(theme == mic_daw::UiTheme::light ? 2 : 1, juce::dontSendNotification);
+    saveStatusLabel.setColour(juce::Label::textColourId, findColour(saveStatusFailed
+        ? mic_daw::themeWarningColourId : mic_daw::themeSuccessColourId));
+    sendLookAndFeelChange();
+    if (pluginBrowserWindow) pluginBrowserWindow->sendLookAndFeelChange();
+    repaint();
+}
+
+void MainComponent::acceptChainEdit(const juce::Result& result)
+{
+    if (result.wasOk()) settingsChanged();
+    else showError("FX chain", result.getErrorMessage());
+    updateFromEngine();
+}
+
+void MainComponent::renameSelectedChain()
+{
+    const auto id = engine.getSelectedChainId();
+    auto* dialog = new juce::AlertWindow("Rename chain", "Choose a name for this FX chain.",
+                                        juce::MessageBoxIconType::NoIcon);
+    dialog->setLookAndFeel(&lookAndFeel);
+    dialog->addTextEditor("name", chainBox.getText(), "Name");
+    dialog->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    dialog->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    chooserBusy = true;
+    updateFromEngine();
+    const auto safeThis = juce::Component::SafePointer<MainComponent>(this);
+    dialog->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, dialog, id](int result)
+    {
+        if (safeThis == nullptr) return;
+        safeThis->chooserBusy = false;
+        if (result == 1)
+            safeThis->acceptChainEdit(safeThis->engine.renameChain(id, dialog->getTextEditorContents("name")));
+        else safeThis->updateFromEngine();
+    }), true);
 }
 
 void MainComponent::resized()
 {
     auto area = getLocalBounds().reduced(kMargin);
-    auto header = area.removeFromTop(42);
-    titleLabel.setBounds(header.removeFromTop(36));
-
-    auto primaryControls = area.removeFromTop(mic_daw::standardButtonHeight);
+    constexpr int actionWidth = mic_daw::standardButtonWidth * 2 + 8;
+    auto header = area.removeFromTop(54);
+    auto settings = header.removeFromRight(actionWidth);
+    titleLabel.setBounds(header.withTrimmedRight(16));
+    auto dsp = settings.removeFromLeft(mic_daw::standardButtonWidth);
+    settings.removeFromLeft(8);
+    dspRateLabel.setBounds(dsp.removeFromTop(18)); dsp.removeFromTop(4);
+    dspRateBox.setBounds(dsp.removeFromTop(mic_daw::standardButtonHeight));
+    themeLabel.setBounds(settings.removeFromTop(18)); settings.removeFromTop(4);
+    themeBox.setBounds(settings.removeFromTop(mic_daw::standardButtonHeight));
+    area.removeFromTop(6);
     const auto placeButton = [](juce::Rectangle<int>& row, juce::Component& button)
     {
-        button.setBounds(row.removeFromLeft(mic_daw::standardButtonWidth)
-                             .withHeight(mic_daw::standardButtonHeight));
+        button.setBounds(row.removeFromLeft(mic_daw::standardButtonWidth).withHeight(mic_daw::standardButtonHeight));
         row.removeFromLeft(8);
     };
-    placeButton(primaryControls, bridgeToggle);
-    placeButton(primaryControls, autoRecoverToggle);
-    placeButton(primaryControls, retryButton);
-    placeButton(primaryControls, refreshButton);
+    auto primary = area.removeFromTop(30);
+    auto actions = primary.removeFromRight(actionWidth);
+    placeButton(primary, bridgeToggle); placeButton(primary, autoRecoverToggle);
+    placeButton(actions, retryButton); placeButton(actions, refreshButton);
     area.removeFromTop(8);
-    auto secondaryControls = area.removeFromTop(mic_daw::standardButtonHeight);
-    placeButton(secondaryControls, saveButton);
-    placeButton(secondaryControls, loadButton);
+    auto presets = area.removeFromTop(30);
+    actions = presets.removeFromRight(actionWidth);
+    presetLabel.setBounds(presets.removeFromLeft(55));
+    presetBox.setBounds(presets.withTrimmedRight(8));
+    placeButton(actions, saveButton); placeButton(actions, loadButton);
     saveStatusLabel.setBounds(area.removeFromTop(22));
-    area.removeFromTop(kGap);
-
-    auto endpointArea = area.removeFromTop(210);
-    auto inputArea = endpointArea.removeFromLeft((endpointArea.getWidth() - kGap) / 2);
-    endpointArea.removeFromLeft(kGap);
-    auto outputArea = endpointArea;
-    inputGroup.setBounds(inputArea);
-    outputGroup.setBounds(outputArea);
-
-    auto inputContent = inputArea.reduced(16, 25);
-    auto row = inputContent.removeFromTop(kRowHeight);
-    inputDeviceLabel.setBounds(row.removeFromLeft(76));
-    inputDeviceBox.setBounds(row);
-    inputContent.removeFromTop(8);
-    row = inputContent.removeFromTop(kRowHeight);
-    inputChannelLabel.setBounds(row.removeFromLeft(76));
-    inputChannelBox.setBounds(row);
-    inputContent.removeFromTop(10);
-    inputStatusLabel.setBounds(inputContent.removeFromTop(38));
-    row = inputContent.removeFromTop(28);
-    inputMeterLabel.setBounds(row.removeFromLeft(38));
-    inputRmsLabel.setBounds(row.removeFromRight(kRmsLabelWidth));
-    row.removeFromRight(8);
-    inputMeter.setBounds(row.reduced(0, 5));
-
-    auto outputContent = outputArea.reduced(16, 25);
-    row = outputContent.removeFromTop(kRowHeight);
-    outputDeviceLabel.setBounds(row.removeFromLeft(76));
-    outputDeviceBox.setBounds(row);
-    outputContent.removeFromTop(10);
-    outputStatusLabel.setBounds(outputContent.removeFromTop(38));
-    row = outputContent.removeFromTop(28);
-    outputMeterLabel.setBounds(row.removeFromLeft(38));
-    outputRmsLabel.setBounds(row.removeFromRight(kRmsLabelWidth));
-    row.removeFromRight(8);
-    outputMeter.setBounds(row.reduced(0, 5));
-
-    area.removeFromTop(kGap);
-    const auto pluginHeight = juce::jlimit(
-        220, 330, area.getHeight() - kGap - kMinDiagnosticsHeight);
-    auto pluginArea = area.removeFromTop(pluginHeight);
+    bodyViewport.setBounds(area);
+    const int width = bodyViewport.getWidth() - bodyViewport.getScrollBarThickness();
+    constexpr int rackHeight = AudioEngine::kMaxPluginSlots * (kFxRowHeight + kFxRowGap) - kFxRowGap;
+    constexpr int pluginHeight = 26 + 30 + 8 + 30 + 8 + rackHeight + 16;
+    bodyContent.setSize(width, 672 + pluginHeight + kGap + kMinDiagnosticsHeight);
+    auto content = bodyContent.getLocalBounds();
+    const int cardWidth = (width - kGap) / 2;
+    for (int i = 0; i < 4; ++i)
+        endpointCards[static_cast<std::size_t>(i)]->setBounds((i % 2) * (cardWidth + kGap), (i / 2) * 336, cardWidth, 324);
+    content.removeFromTop(672);
+    auto pluginArea = content.removeFromTop(pluginHeight);
     pluginGroup.setBounds(pluginArea);
-    auto pluginContent = pluginArea.reduced(14, 26);
+    auto pluginContent = pluginArea.reduced(14, 0);
+    pluginContent.removeFromTop(26);
+    pluginContent.removeFromBottom(16);
+    auto chainsToolbar = pluginContent.removeFromTop(mic_daw::standardButtonHeight);
+    chainBox.setBounds(chainsToolbar.removeFromLeft(chainsToolbar.getWidth() - 4 * (mic_daw::standardButtonWidth + 8)));
+    chainsToolbar.removeFromLeft(8);
+    placeButton(chainsToolbar, addChainButton); placeButton(chainsToolbar, duplicateChainButton);
+    placeButton(chainsToolbar, renameChainButton); placeButton(chainsToolbar, removeChainButton);
+    pluginContent.removeFromTop(8);
     auto pluginToolbar = pluginContent.removeFromTop(30);
     browsePluginsButton.setBounds(pluginToolbar.removeFromLeft(mic_daw::standardButtonWidth));
     pluginContent.removeFromTop(8);
-    rackViewport.setBounds(pluginContent);
-
-    const auto contentHeight = AudioEngine::kMaxPluginSlots * (kFxRowHeight + kFxRowGap)
-                               - kFxRowGap;
-    const auto contentWidth = juce::jmax(
-        560, rackViewport.getWidth() - rackViewport.getScrollBarThickness());
-    rackContent.setSize(contentWidth, contentHeight);
+    rackContent.setBounds(pluginContent.withHeight(rackHeight));
 
     auto rackArea = rackContent.getLocalBounds();
     for (auto& rowComponent : fxRows)
@@ -1025,9 +1465,9 @@ void MainComponent::resized()
         rackArea.removeFromTop(kFxRowGap);
     }
 
-    area.removeFromTop(kGap);
-    diagnosticsGroup.setBounds(area);
-    auto diagnosticsContent = area.reduced(16, 26);
+    content.removeFromTop(kGap);
+    diagnosticsGroup.setBounds(content);
+    auto diagnosticsContent = content.reduced(16, 20);
     driftLabel.setBounds(diagnosticsContent.removeFromTop(28));
     diagnosticsContent.removeFromTop(6);
     logView.setBounds(diagnosticsContent);
@@ -1035,28 +1475,17 @@ void MainComponent::resized()
 
 void MainComponent::changeListenerCallback(juce::ChangeBroadcaster*)
 {
-    updateDeviceMenus();
-    updateFromEngine();
+    if (startupState == StartupState::ready) updateFromEngine();
 }
 
 void MainComponent::timerCallback()
 {
     const auto meters = engine.getMeterSnapshot();
-    inputMeter.setLevel(meters.inputPeak);
-    outputMeter.setLevel(meters.outputPeak);
-    inputRmsLabel.setText(mic_daw::formatPeakAndRms(meters.inputPeak, meters.inputRms), juce::dontSendNotification);
-    outputRmsLabel.setText(mic_daw::formatPeakAndRms(meters.outputPeak, meters.outputRms), juce::dontSendNotification);
-
-    const auto target = std::max(1, meters.ringTargetFrames);
-    driftLabel.setText(
-        "FIFO " + juce::String(meters.ringFrames) + " / " + juce::String(target)
-        + mic_daw::uiText(u8" frames   ·   보정 ", " frames   |   correction ")
-        + juce::String(meters.driftCorrectionPpm, 1)
-        + juce::String(u8" ppm   ·   underrun ") + juce::String(meters.underruns)
-        + juce::String(u8"   ·   overflow frames ") + juce::String(meters.overruns)
-        + juce::String(u8"   ·   resync ") + juce::String(meters.hardResyncs)
-        + juce::String(u8"   ·   FX latency ") + juce::String(meters.pluginLatencySamples) + " samples",
-        juce::dontSendNotification);
+    for (auto& card : endpointCards) card->updateLevels(meters.inputPeak, meters.inputRms, meters.outputPeak);
+    const auto timing = engine.getProcessingTiming();
+    driftLabel.setText("FX: " + juce::String(meters.pluginLatencySamples) + " samples | Capture peak "
+        + juce::String(timing.callbackPeakMs, 2) + " ms | FX peak " + juce::String(timing.fxPeakMs, 2)
+        + " ms | Over-budget blocks " + juce::String(timing.overBudget), juce::dontSendNotification);
 
     const auto log = startupDiagnostics + "\n" + engine.getRecentLog().joinIntoString("\n");
     if (logView.getText() != log)
@@ -1067,56 +1496,78 @@ void MainComponent::timerCallback()
 
     updateFromEngine();
     observePluginChanges();
-    if (!shuttingDown && !settingsFileBusy
-        && autosave.due(juce::Time::getMillisecondCounterHiRes()))
-        saveSettingsNow();
+    if (shuttingDown || settingsFileBusy) return;
+    const auto now = juce::Time::getMillisecondCounterHiRes();
+    const bool fullSaveFailed = autosave.due(now) && saveSettingsNow().failed();
+    if (globalPreferenceSave.due(now))
+    {
+        const auto result = saveGlobalPreferences();
+        if (result.wasOk())
+        {
+            globalPreferenceSave.saved();
+            if (!fullSaveFailed)
+                updateSaveStatus(autosave.pending() ? "Preferences saved | other changes pending" : "Preferences saved",
+                                 "Global controls are saved in current settings.", false);
+        }
+        else
+        {
+            globalPreferenceSave.retry(now);
+            updateSaveStatus("Preferences save failed | retrying", result.getErrorMessage(), true);
+        }
+    }
 }
 
 void MainComponent::updateDeviceMenus()
 {
-    const juce::ScopedValueSetter<bool> guard(updatingControls, true);
-
-    auto inputs = engine.getInputDevices();
-    const auto desiredInput = engine.getDesiredInputDevice();
-    if (desiredInput.isNotEmpty() && !inputs.contains(desiredInput))
-        inputs.add(desiredInput);
-    inputDeviceBox.clear(juce::dontSendNotification);
-    inputDeviceBox.addItemList(inputs, 1);
-    inputDeviceBox.setText(desiredInput, juce::dontSendNotification);
-
-    auto outputs = engine.getOutputDevices();
-    const auto desiredOutput = engine.getDesiredOutputDevice();
-    if (desiredOutput.isNotEmpty() && !outputs.contains(desiredOutput))
-        outputs.add(desiredOutput);
-    outputDeviceBox.clear(juce::dontSendNotification);
-    outputDeviceBox.addItemList(outputs, 1);
-    outputDeviceBox.setText(desiredOutput, juce::dontSendNotification);
+    for (auto& card : endpointCards) if (card) card->refresh();
 }
 
 void MainComponent::updateFromEngine()
 {
     const juce::ScopedValueSetter<bool> guard(updatingControls, true);
-    const auto controlsEnabled = !settingsFileBusy
+    const auto startupReady = startupState == StartupState::ready;
+    const auto controlsEnabled = startupReady && !settingsFileBusy
                                  && persistenceBlockedReason.isEmpty();
-    bridgeToggle.setToggleState(engine.isBridgeEnabled(), juce::dontSendNotification);
-    autoRecoverToggle.setToggleState(engine.isAutoRecoverEnabled(), juce::dontSendNotification);
-    inputChannelBox.setSelectedId(engine.getInputChannelMode() + 1, juce::dontSendNotification);
+    themeBox.setEnabled(startupReady && !settingsFileBusy);
+    if (startupState != StartupState::restoring)
+    {
+        bridgeToggle.setVisible(startupReady);
+        autoRecoverToggle.setVisible(startupReady);
+        bridgeToggle.setToggleState(engine.isBridgeEnabled(), juce::dontSendNotification);
+        autoRecoverToggle.setToggleState(engine.isAutoRecoverEnabled(), juce::dontSendNotification);
+    }
     bridgeToggle.setEnabled(controlsEnabled);
     autoRecoverToggle.setEnabled(controlsEnabled);
     retryButton.setEnabled(controlsEnabled);
     refreshButton.setEnabled(controlsEnabled);
-    inputDeviceBox.setEnabled(controlsEnabled);
-    inputChannelBox.setEnabled(controlsEnabled);
-    outputDeviceBox.setEnabled(controlsEnabled);
-    const auto fileControlsEnabled = !chooserBusy && !shuttingDown;
+    dspRateBox.setEnabled(controlsEnabled && !chooserBusy);
+    const auto dspRate = engine.getDspSampleRate();
+    if (!dspRateBox.isPopupActive() && displayedDspRate != dspRate)
+    {
+        dspRateBox.setSelectedId(dspRate, juce::dontSendNotification);
+        displayedDspRate = dspRate;
+    }
+    for (auto& card : endpointCards) { card->setEnabled(controlsEnabled); card->refresh(startupReady); }
+    juce::StringArray chainIds, chainNames;
+    for (const auto& chain : engine.getChains()) { chainIds.add(chain.id); chainNames.add(chain.name); }
+    if (!chainBox.isPopupActive() && (chainIds != displayedChainIds || chainNames != displayedChainNames
+        || renderedSelectedChain != engine.getSelectedChainId()))
+    {
+        chainBox.clear(juce::dontSendNotification);
+        chainBox.addItemList(chainNames, 1);
+        chainBox.setSelectedId(chainIds.indexOf(engine.getSelectedChainId()) + 1, juce::dontSendNotification);
+        displayedChainIds = chainIds; displayedChainNames = chainNames;
+        renderedSelectedChain = engine.getSelectedChainId();
+    }
+    chainBox.setEnabled(controlsEnabled && !chooserBusy);
+    addChainButton.setEnabled(controlsEnabled && !chooserBusy && chainIds.size() < AudioEngine::kMaxChains);
+    duplicateChainButton.setEnabled(addChainButton.isEnabled());
+    renameChainButton.setEnabled(controlsEnabled && !chooserBusy);
+    removeChainButton.setEnabled(controlsEnabled && !chooserBusy && chainIds.size() > 1);
+    const auto fileControlsEnabled = startupReady && !chooserBusy && !shuttingDown;
     saveButton.setEnabled(fileControlsEnabled && persistenceBlockedReason.isEmpty());
-    loadButton.setEnabled(fileControlsEnabled);
-    const auto input = engine.getInputSnapshot();
-    const auto output = engine.getOutputSnapshot();
-    inputStatusLabel.setText(describeEndpoint(input), juce::dontSendNotification);
-    outputStatusLabel.setText(describeEndpoint(output), juce::dontSendNotification);
-    inputStatusLabel.setColour(juce::Label::textColourId, colourForState(input.state));
-    outputStatusLabel.setColour(juce::Label::textColourId, colourForState(output.state));
+    loadButton.setEnabled(fileControlsEnabled && persistenceBlockedReason.isEmpty());
+    presetBox.setEnabled(fileControlsEnabled);
 
     const auto plugins = engine.getPluginSlots();
     const auto pluginCount = juce::jmin(static_cast<int>(plugins.size()),
@@ -1146,8 +1597,13 @@ void MainComponent::updateFromEngine()
         const auto* snapshot = slotIndex < pluginCount
                                    ? &plugins[static_cast<std::size_t>(slotIndex)]
                                    : nullptr;
+        mic_daw::FxSlotState state;
+        if (snapshot != nullptr)
+            state = { snapshot->name, snapshot->path, snapshot->formatName, snapshot->restoreError,
+                      snapshot->available, snapshot->bypassed, snapshot->active,
+                      snapshot->reportedLatencySamples, snapshot->effectiveLatencySamples };
         fxRows[static_cast<std::size_t>(slotIndex)]->update(
-            snapshot, pluginCount, controlsEnabled && !chooserBusy);
+            snapshot != nullptr ? &state : nullptr, pluginCount, controlsEnabled && !chooserBusy);
     }
 }
 
@@ -1201,9 +1657,12 @@ void MainComponent::closePluginBrowser()
 {
     ++pluginBrowserGeneration;
     pluginBrowserWindow.reset();
-    chooserBusy = false;
+    chooserBusy = settingsFileBusy;
     if (!shuttingDown)
+    {
+        refreshPresets();
         updateFromEngine();
+    }
 }
 
 void MainComponent::choosePluginFile(int slotIndex)
@@ -1298,23 +1757,24 @@ void MainComponent::showPluginEditor(int slotIndex)
     editedPlugin = plugin;
     editedPluginSlot = slotIndex;
     pluginEditorWindow = std::make_unique<PluginEditorWindow>(
-        *plugin,
+        *plugin, lookAndFeel,
         [safeThis = juce::Component::SafePointer<MainComponent>(this), generation]
         {
             if (safeThis != nullptr
                 && safeThis->pluginEditorGeneration == generation)
                 safeThis->closePluginEditor();
-        });
+        }, [this, plugin] { engine.setPluginEditorInteraction(plugin, true); });
 }
 
 void MainComponent::closePluginEditor()
 {
-    const auto hadEditor = pluginEditorWindow != nullptr;
+    const auto edited = pluginEditorWindow != nullptr && pluginEditorWindow->receivedEditorInput();
     ++pluginEditorGeneration;
     pluginEditorWindow.reset();
+    engine.setPluginEditorInteraction(editedPlugin, false);
     editedPlugin = nullptr;
     editedPluginSlot = -1;
-    if (hadEditor && !shuttingDown)
+    if (edited && !shuttingDown)
         settingsChanged();
 }
 
@@ -1352,13 +1812,22 @@ void MainComponent::setPluginBypassed(int slotIndex, bool bypassed)
     settingsChanged();
 }
 
+void MainComponent::setPluginActive(int slotIndex, bool active)
+{
+    if (chooserBusy || updatingControls)
+        return;
+
+    const auto result = engine.setPluginActive(slotIndex, active);
+    updateFromEngine();
+    if (result.wasOk())
+        settingsChanged();
+    else
+        showError(mic_daw::uiText("Could not activate FX"), result.getErrorMessage());
+}
+
 void MainComponent::showError(const juce::String& title, const juce::String& message)
 {
-    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
-                                           title,
-                                           message,
-                                           mic_daw::uiText(u8"확인", "OK"),
-                                           this);
+    presentError(title, message);
 }
 
 juce::Colour MainComponent::colourForState(AudioEngine::EndpointState state)

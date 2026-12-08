@@ -156,6 +156,38 @@ void testBusyCallbackDefersWithoutReading()
     require(plugin.snapshotCalls == 1, "The retry must snapshot exactly once");
     require(cache == plugin.payload.toBase64Encoding(), "Retry must update the cache after contention");
 }
+void testExplicitCaptureDrainsAndResumes()
+{
+    for (const auto fail : { false, true })
+    {
+        FakePlugin plugin;
+        plugin.payload = binaryState();
+        plugin.behaviour = fail ? FakePlugin::Behaviour::empty : FakePlugin::Behaviour::valid;
+        juce::WaitableEvent locked, release;
+        bool drained = false, resumed = false;
+        juce::String cache = "old-state";
+        std::thread callback([&]
+        {
+            const juce::ScopedLock lock(plugin.getCallbackLock());
+            locked.signal(); static_cast<void>(release.wait(2000.0));
+        });
+        const bool started = locked.wait(2000.0);
+        const auto result = mic_daw::captureWithPausedProcessing(
+            [&] { release.signal(); callback.join(); drained = true; },
+            [&]
+            {
+                require(drained && !resumed, "Explicit capture must follow callback drain");
+                return mic_daw::capturePluginState(plugin, cache, true);
+            }, [&] { resumed = true; });
+        require(started && resumed, "Explicit operation resumes after busy callback drains");
+        require(result.wasOk() == !fail, "Busy processing no longer defers explicit capture; real plugin failure still fails");
+        require(cache == (fail ? juce::String("old-state") : plugin.payload.toBase64Encoding()), "Failure preserves old state; success captures latest state");
+    }
+    bool resumed = false;
+    const auto thrown = mic_daw::captureWithPausedProcessing([] {},
+        []() -> juce::Result { throw std::runtime_error("capture failure"); }, [&] { resumed = true; });
+    require(thrown.failed() && resumed, "Unexpected capture exception also resumes old processing");
+}
 } // namespace
 
 int main()
@@ -172,6 +204,7 @@ int main()
         }
 
         testBusyCallbackDefersWithoutReading();
+        testExplicitCaptureDrainsAndResumes();
         std::cout << "Plugin state persistence: " << checks << " checks passed\n";
         return 0;
     }

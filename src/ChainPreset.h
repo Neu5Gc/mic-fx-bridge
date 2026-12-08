@@ -4,6 +4,7 @@
 
 #include "UiText.h"
 
+#include <cstring>
 #include <vector>
 #include <memory>
 
@@ -18,6 +19,7 @@ struct ChainPreset
         juce::String formatName = "VST3";
         juce::String stateBase64;
         bool bypassed = false;
+        bool active = true;
     };
 
     std::vector<Slot> slots;
@@ -63,17 +65,19 @@ public:
                 || !parseInteger(slot.stateBase64.substring(0, dot), maxStateBytes, bytes)
                 || bytes == 0)
                 return badSlot();
-            const auto encoded = slot.stateBase64.substring(dot + 1);
-            if (encoded.length() != (bytes * 8 + 5) / 6
-                || !encoded.containsOnly(".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"))
+            // JUCE packs low bits first. Alphabet, exact length and zero high
+            // padding bits fully specify a canonical encoding without a round trip.
+            constexpr char alphabet[] = ".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+";
+            const char* payload = slot.stateBase64.toRawUTF8() + dot + 1;
+            const auto length = static_cast<std::size_t>((bytes * 8 + 5) / 6);
+            if (std::strspn(payload, alphabet) != length || payload[length] != '\0')
+                return badSlot();
+            const int tailBits = (bytes * 8) % 6;
+            if (tailBits != 0 && std::strchr(alphabet, payload[length - 1]) - alphabet >= (std::ptrdiff_t{1} << tailBits))
                 return badSlot();
             totalBytes += bytes;
             if (totalBytes > maxTotalStateBytes)
                 return invalid();
-            juce::MemoryBlock decoded;
-            if (!decoded.fromBase64Encoding(slot.stateBase64)
-                || decoded.toBase64Encoding() != slot.stateBase64)
-                return badSlot();
         }
         return juce::Result::ok();
     }
@@ -126,6 +130,7 @@ public:
             entry->setAttribute("identifier", slot.identifier);
             entry->setAttribute("format", slot.formatName);
             entry->setAttribute("bypassed", slot.bypassed ? "1" : "0");
+            entry->setAttribute("active", slot.active ? "1" : "0");
             entry->setAttribute("state", slot.stateBase64);
         }
         const auto text = xml.toString();
@@ -195,6 +200,9 @@ private:
             slot.stateBase64 = entry->getStringAttribute("state");
             if (!parseBypass(entry->getStringAttribute("bypassed"), slot.bypassed))
                 return invalid();
+            if (entry->hasAttribute("active")
+                && !parseBypass(entry->getStringAttribute("active"), slot.active))
+                return invalid();
             candidate.slots.push_back(std::move(slot));
         }
         return juce::Result::ok();
@@ -233,7 +241,7 @@ private:
                 continue;
             bool known = false;
             for (int index = 0; index < count && rack; ++index)
-                for (const auto* suffix : { "Path", "Identifier", "Format", "State", "Bypassed" })
+                for (const auto* suffix : { "Path", "Identifier", "Format", "State", "Bypassed", "Active" })
                     known = known || name == "pluginSlot" + juce::String(index) + suffix;
             if (!known)
                 return invalid();
@@ -248,11 +256,15 @@ private:
             slot.stateBase64 = values.getValue(prefix + "State", {});
             if (!parseBypass(values.getValue(prefix + "Bypassed", {}), slot.bypassed))
                 return invalid();
+            if (values.containsKey(prefix + "Active")
+                && !parseBypass(values.getValue(prefix + "Active", {}), slot.active))
+                return invalid();
             candidate.slots.push_back(std::move(slot));
         }
         return juce::Result::ok();
     }
 
+public:
     static bool equal(const ChainPreset& left, const ChainPreset& right)
     {
         if (left.slots.size() != right.slots.size())
@@ -262,7 +274,7 @@ private:
             const auto& a = left.slots[i];
             const auto& b = right.slots[i];
             if (a.path != b.path || a.identifier != b.identifier || a.formatName != b.formatName
-                || a.stateBase64 != b.stateBase64 || a.bypassed != b.bypassed)
+                || a.stateBase64 != b.stateBase64 || a.bypassed != b.bypassed || a.active != b.active)
                 return false;
         }
         return true;

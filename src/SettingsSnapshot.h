@@ -2,6 +2,8 @@
 
 #include "ChainPreset.h"
 #include "LegacySettings.h"
+#include "AudioPreferences.h"
+#include "RoutingGraph.h"
 
 namespace mic_daw
 {
@@ -12,23 +14,46 @@ struct SettingsSnapshot
     juce::StringPairArray properties { false };
 };
 
-struct DecodedSettingsSnapshot
+struct DecodedSettingsSnapshot : AudioPreferences
 {
     juce::String inputDevice;
     juce::String outputDevice;
     int inputChannelMode = 0;
+    float inputGainDb = 0.0f;
     bool bridgeEnabled = true;
     bool autoRecover = true;
     ChainPreset chain;
+    RoutingGraph graph;
 };
+
+enum class SettingsScope { current, namedPreset };
 
 class SettingsSnapshotCodec final
 {
 public:
     static constexpr juce::int64 maxFileBytes = ChainPresetCodec::maxFileBytes;
 
+    [[nodiscard]] static bool sameNamedContents(const SettingsSnapshot& current, const SettingsSnapshot& named)
+    {
+        DecodedSettingsSnapshot a, b;
+        if (decode(current, a, SettingsScope::namedPreset).failed() || decode(named, b, SettingsScope::namedPreset).failed())
+            return false;
+        if (a.inputBackend != b.inputBackend || a.inputDevice != b.inputDevice || a.inputChannelMode != b.inputChannelMode
+            || a.inputGainDb != b.inputGainDb || a.inputBufferSize != b.inputBufferSize
+            || a.graph.routes != b.graph.routes || a.graph.chains.size() != b.graph.chains.size()) return false;
+        for (std::size_t i = 0; i < a.graph.chains.size(); ++i)
+        {
+            const auto& left = a.graph.chains[i];
+            const auto& right = b.graph.chains[i];
+            if (left.id != right.id || left.name != right.name || !ChainPresetCodec::equal(left.preset, right.preset))
+                return false;
+        }
+        return true;
+    }
+
     [[nodiscard]] static juce::Result decode(const SettingsSnapshot& snapshot,
-                                            DecodedSettingsSnapshot& destination)
+                                            DecodedSettingsSnapshot& destination,
+                                            SettingsScope scope = SettingsScope::current)
     {
         const auto& values = snapshot.properties;
         if (values.size() > 256)
@@ -46,18 +71,26 @@ public:
 
         DecodedSettingsSnapshot candidate;
         if (!values.containsKey("inputDevice") || !values.containsKey("outputDevice")
-            || !parseBool(values["bridgeEnabled"], candidate.bridgeEnabled)
-            || !parseBool(values["autoRecover"], candidate.autoRecover)
+            || (scope == SettingsScope::current && !parseBool(values["bridgeEnabled"], candidate.bridgeEnabled))
+            || (scope == SettingsScope::current && !parseBool(values["autoRecover"], candidate.autoRecover))
             || !parseInt(values["inputChannelMode"], 2, candidate.inputChannelMode))
             return invalid();
         candidate.inputDevice = values["inputDevice"];
         candidate.outputDevice = values["outputDevice"];
+        if (values.containsKey("inputGainDb") && !parseEndpointGain(values["inputGainDb"], candidate.inputGainDb)) return invalid();
         if (candidate.inputDevice.length() > 32767 || candidate.outputDevice.length() > 32767)
+            return invalid();
+
+        if (!decodeAudioPreferences(values, candidate))
             return invalid();
 
         int count = 0;
         const auto rack = values.containsKey("pluginRackCount");
-        if (rack)
+        if (values["pluginRackVersion"] == "2")
+        {
+            if (!values.containsKey("routingGraph") || values["pluginRackCount"] != "16") return invalid();
+        }
+        else if (rack)
         {
             if (values["pluginRackVersion"] != "1"
                 || !parseInt(values["pluginRackCount"], ChainPresetCodec::maxSlots, count))
@@ -74,7 +107,7 @@ public:
                 continue;
             bool known = false;
             for (int index = 0; index < count && rack; ++index)
-                for (const auto* suffix : { "Path", "Identifier", "Format", "State", "Bypassed" })
+                for (const auto* suffix : { "Path", "Identifier", "Format", "State", "Bypassed", "Active" })
                     known = known || name == "pluginSlot" + juce::String(index) + suffix;
             if (!known)
                 return invalid();
@@ -89,19 +122,39 @@ public:
             slot.stateBase64 = values[prefix + "State"];
             if (!parseBool(values[prefix + "Bypassed"], slot.bypassed))
                 return invalid();
+            if (values.containsKey(prefix + "Active")
+                && !parseBool(values[prefix + "Active"], slot.active))
+                return invalid();
             candidate.chain.slots.push_back(std::move(slot));
         }
         const auto checked = ChainPresetCodec::validate(candidate.chain);
         if (checked.failed())
             return checked;
+        if (values.containsKey("routingGraph"))
+        {
+            const auto routing = decodeRoutingGraph(values["routingGraph"], candidate.graph);
+            if (routing.failed()) return routing;
+        }
+        else
+        {
+            candidate.graph.chains.push_back({ "chain-1", "Chain 1", candidate.chain });
+            auto& first = candidate.graph.routes[0];
+            first = { candidate.outputBackend, candidate.outputDevice, "chain-1", candidate.outputChannelSelection,
+                candidate.outputBufferSize, candidate.fifoTargetMs, candidate.mainOutputEnabled };
+            candidate.graph.routes[1] = { candidate.secondaryOutputBackend, candidate.secondaryOutputDevice, "chain-1",
+                candidate.secondaryOutputChannelSelection, candidate.secondaryOutputBufferSize,
+                candidate.secondaryOutputFifoMs, candidate.secondaryOutputEnabled };
+            const auto graphChecked = validateRoutingGraph(candidate.graph);
+            if (graphChecked.failed()) return graphChecked;
+        }
         destination = std::move(candidate);
         return juce::Result::ok();
     }
 
-    [[nodiscard]] static juce::Result validate(const SettingsSnapshot& snapshot)
+    [[nodiscard]] static juce::Result validate(const SettingsSnapshot& snapshot, SettingsScope scope = SettingsScope::current)
     {
         DecodedSettingsSnapshot ignored;
-        return decode(snapshot, ignored);
+        return decode(snapshot, ignored, scope);
     }
 
     [[nodiscard]] static juce::Result fromProperties(const juce::PropertySet& source,
@@ -132,7 +185,8 @@ public:
         return juce::Result::ok();
     }
 
-    [[nodiscard]] static juce::Result read(const juce::File& file, SettingsSnapshot& destination)
+    [[nodiscard]] static juce::Result read(const juce::File& file, SettingsSnapshot& destination,
+                                           SettingsScope scope = SettingsScope::current)
     {
         // Never interpret a chain export as complete settings, even if renamed
         // file contents happen to look like a legacy PropertiesFile.
@@ -165,7 +219,8 @@ public:
                 : entry->getStringAttribute("val");
             candidate.properties.set(name, value);
         }
-        const auto checked = validate(candidate);
+        if (scope == SettingsScope::namedPreset) stripGlobalSettings(candidate.properties);
+        const auto checked = validate(candidate, scope);
         if (checked.wasOk())
         {
             stripRetiredSettings(candidate.properties);
@@ -174,16 +229,18 @@ public:
         return checked;
     }
 
-    [[nodiscard]] static juce::Result write(const juce::File& file, const SettingsSnapshot& snapshot)
+    [[nodiscard]] static juce::Result write(const juce::File& file, const SettingsSnapshot& snapshot,
+                                            SettingsScope scope = SettingsScope::current)
     {
-        const auto checked = validate(snapshot);
+        SettingsSnapshot cleaned = snapshot;
+        if (scope == SettingsScope::namedPreset) stripGlobalSettings(cleaned.properties);
+        const auto checked = validate(cleaned, scope);
         if (checked.failed())
             return checked;
         if (!file.hasFileExtension("settings") || file.isDirectory())
             return juce::Result::fail(mic_daw::uiText("Choose a file with the .settings extension."));
         if (file.getParentDirectory().createDirectory().failed())
             return writeFailed();
-        SettingsSnapshot cleaned = snapshot;
         stripRetiredSettings(cleaned.properties);
         juce::XmlElement xml("PROPERTIES");
         for (int i = 0; i < cleaned.properties.size(); ++i)
@@ -205,7 +262,7 @@ public:
                 return writeFailed();
         }
         SettingsSnapshot verified;
-        if (read(temporary.getFile(), verified).failed()
+        if (read(temporary.getFile(), verified, scope).failed()
             || verified.properties != cleaned.properties
             || !temporary.overwriteTargetFileWithTemporary())
             return writeFailed();
@@ -213,6 +270,11 @@ public:
     }
 
 private:
+    static void stripGlobalSettings(juce::StringPairArray& values)
+    {
+        for (const auto* key : { "uiTheme", "dspSampleRate", "bridgeEnabled", "autoRecover", "selectedPresetName", "presetModified" })
+            values.remove(juce::StringRef(key));
+    }
     static juce::Result invalid()
     {
         return juce::Result::fail(mic_daw::uiText("This is not a valid full settings file. The current settings are retained."));
@@ -270,6 +332,33 @@ template <typename RuntimeSlot, typename SlotFactory, typename BeforeCommit, typ
         return juce::Result::fail(mic_daw::uiText("Settings preparation failed; the current settings are retained."));
     }
     publish(decoded, slots);
+    return juce::Result::ok();
+}
+// Transaction used by the live multi-chain engine and injected failure tests.
+// No graph is published before all chains and the durable write succeed.
+template <typename ChainRuntime, typename Factory, typename BeforeCommit, typename Publish>
+juce::Result stageRoutingSettings(const SettingsSnapshot& snapshot, Factory&& factory,
+    BeforeCommit&& beforeCommit, Publish&& publish)
+{
+    DecodedSettingsSnapshot decoded;
+    std::vector<std::unique_ptr<ChainRuntime>> chains;
+    try
+    {
+        auto result = SettingsSnapshotCodec::decode(snapshot, decoded);
+        if (result.failed()) return result;
+        for (const auto& source : decoded.graph.chains)
+        {
+            std::unique_ptr<ChainRuntime> chain;
+            result = factory(source, chain, decoded);
+            if (result.failed()) return result;
+            if (!chain) return juce::Result::fail("A chain could not be prepared.");
+            chains.push_back(std::move(chain));
+        }
+        result = beforeCommit();
+        if (result.failed()) return result;
+    }
+    catch (...) { return juce::Result::fail("Routing settings preparation failed; current graph retained."); }
+    publish(decoded, chains);
     return juce::Result::ok();
 }
 } // namespace mic_daw

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 cmake_policy(SET CMP0091 NEW)
-project(MicVstBridge VERSION 0.4.5 LANGUAGES CXX)
+project(MicVstBridge VERSION 0.6.20 LANGUAGES CXX)
 
 if (NOT WIN32 OR NOT MSVC)
     message(FATAL_ERROR "Mic FX Bridge currently supports Windows with MSVC only")
@@ -38,6 +38,11 @@ if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/JUCE/CMakeLists.txt")
     if (juce_wasapi_patch_result)
         message(FATAL_ERROR "Unable to apply the JUCE WASAPI session initialization fix")
     endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" "-DJUCE_SOURCE_DIR=${MIC_VST_BRIDGE_JUCE_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PatchJuceAsioContracts.cmake" RESULT_VARIABLE juce_asio_patch_result)
+    if (juce_asio_patch_result)
+        message(FATAL_ERROR "Unable to apply reviewed JUCE ASIO contract fixes")
+    endif()
     add_subdirectory(.deps/JUCE)
 else()
     include(FetchContent)
@@ -53,6 +58,9 @@ else()
         COMMAND "${CMAKE_COMMAND}"
             "-DJUCE_SOURCE_DIR=<SOURCE_DIR>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PatchJuceWasapiSession.cmake"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DJUCE_SOURCE_DIR=<SOURCE_DIR>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/PatchJuceAsioContracts.cmake"
     )
     FetchContent_MakeAvailable(JUCE)
     set(MIC_VST_BRIDGE_JUCE_SOURCE_DIR "${juce_SOURCE_DIR}")
@@ -74,6 +82,28 @@ set(MIC_VST_BRIDGE_APP_SOURCES
     src/Main.cpp
     src/MainComponent.cpp
     src/MainComponent.h
+    src/OutputRouteSetup.h
+    src/EndpointCard.h
+    src/PeakLevelMeter.h
+    src/SampleRateConverter.h
+    src/UiTheme.h
+    src/EndpointGain.h
+    src/FullPresetStore.h
+    src/FxSlotRow.cpp
+    src/FxSlotRow.h
+    src/OutputChannelSelector.h
+    src/OutputSwitches.h
+    src/OutputChannelRouting.h
+    src/SecondaryOutputPanel.h
+    src/SecondaryOutputTransport.h
+    src/RoutingGraph.h
+    src/RoutingRender.h
+    src/RoutingSessionPlan.h
+    src/AudioPreferences.h
+    src/LatencyPolicy.h
+    src/LatencyObservation.h
+    src/ProcessingTiming.h
+    src/PluginActivation.h
     src/AudioEngine.cpp
     src/AudioEngine.h
     src/PluginBrowser.cpp
@@ -132,7 +162,7 @@ function(add_mic_vst_bridge_app target_name)
         MIC_VST_BRIDGE_ENGLISH=1
         JUCE_WASAPI=1
         JUCE_DIRECTSOUND=0
-        JUCE_ASIO=0
+        JUCE_ASIO=1
     )
 
     target_link_libraries(${target_name} PRIVATE
@@ -207,6 +237,66 @@ target_link_libraries(Vst3HostSmoke PRIVATE
 
 enable_testing()
 
+juce_add_console_app(RoutingTests PRODUCT_NAME "Routing Tests")
+target_sources(RoutingTests PRIVATE tests/RoutingTests.cpp)
+target_include_directories(RoutingTests PRIVATE src)
+target_compile_definitions(RoutingTests PRIVATE JUCE_USE_CURL=0)
+target_link_libraries(RoutingTests PRIVATE juce::juce_core
+    juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+add_test(NAME RoutingTests COMMAND RoutingTests)
+
+juce_add_console_app(MainRoutingUiTests PRODUCT_NAME "Main Routing UI Tests")
+set(MIC_ROUTING_UI_SOURCES ${MIC_VST_BRIDGE_APP_SOURCES})
+list(REMOVE_ITEM MIC_ROUTING_UI_SOURCES src/Main.cpp)
+target_sources(MainRoutingUiTests PRIVATE tests/MainRoutingUiTests.cpp ${MIC_ROUTING_UI_SOURCES})
+target_include_directories(MainRoutingUiTests PRIVATE src)
+target_compile_definitions(MainRoutingUiTests PRIVATE
+    JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
+    JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_AU=0 JUCE_PLUGINHOST_LV2=0 JUCE_PLUGINHOST_VST=0
+    MIC_VST_BRIDGE_ENGLISH=1 JUCE_WASAPI=1 JUCE_DIRECTSOUND=0 JUCE_ASIO=1
+    JUCE_ASIO_DEBUGGING=1)
+
+# Symbols and internal ASIO logs belong only to this opt-in hardware probe/test
+# executable. Delivered app targets keep their ordinary release settings.
+target_compile_options(MainRoutingUiTests PRIVATE /Zi)
+target_link_options(MainRoutingUiTests PRIVATE /DEBUG:FULL /OPT:REF /OPT:ICF)
+add_executable(AsioThreadTrace tests/AsioThreadTrace.cpp)
+target_link_libraries(AsioThreadTrace PRIVATE dbghelp)
+target_link_libraries(MainRoutingUiTests PRIVATE juce::juce_audio_utils juce::juce_cryptography
+    juce::juce_dsp juce::juce_gui_extra juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags)
+juce_generate_juce_header(MainRoutingUiTests)
+add_test(NAME MainRoutingUiTests COMMAND MainRoutingUiTests)
+add_test(NAME AsioProbeSupervisorTests COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/AsioProbeSupervisorTests.ps1"
+    -ProjectRoot "${CMAKE_CURRENT_SOURCE_DIR}"
+    -ProbeExecutable "$<TARGET_FILE:MainRoutingUiTests>"
+    -StackTracer "$<TARGET_FILE:AsioThreadTrace>")
+
+juce_add_console_app(FxSlotRowTests PRODUCT_NAME "FX Slot Row Tests")
+target_sources(FxSlotRowTests PRIVATE tests/FxSlotRowTests.cpp tests/OutputChannelSelectorTests.cpp tests/SecondaryOutputPanelTests.cpp src/FxSlotRow.cpp)
+target_include_directories(FxSlotRowTests PRIVATE src)
+target_compile_definitions(FxSlotRowTests PRIVATE
+    JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_MODAL_LOOPS_PERMITTED=1 MIC_VST_BRIDGE_ENGLISH=1)
+target_link_libraries(FxSlotRowTests PRIVATE
+    juce::juce_gui_basics
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags)
+add_test(NAME FxSlotRowTests COMMAND FxSlotRowTests)
+
+add_executable(LatencyPolicyTests tests/LatencyPolicyTests.cpp)
+target_include_directories(LatencyPolicyTests PRIVATE src)
+add_test(NAME LatencyPolicyTests COMMAND LatencyPolicyTests)
+
+juce_add_console_app(AudioCallbackGuardTests PRODUCT_NAME "Audio Callback Guard Tests")
+target_sources(AudioCallbackGuardTests PRIVATE tests/AudioCallbackGuardTests.cpp)
+target_compile_definitions(AudioCallbackGuardTests PRIVATE JUCE_USE_CURL=0)
+target_link_libraries(AudioCallbackGuardTests PRIVATE
+    juce::juce_audio_basics
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags)
+add_test(NAME AudioCallbackGuardTests COMMAND AudioCallbackGuardTests)
+
 # Optional local input-only hardware probe. Its source is intentionally ignored
 # because it contains workstation-specific device selection.
 if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/WasapiInputProbe.cpp")
@@ -231,7 +321,7 @@ target_link_libraries(DeviceManagerSetupTests PRIVATE
     juce::juce_recommended_warning_flags)
 add_test(NAME DeviceManagerSetupTests COMMAND DeviceManagerSetupTests)
 
-foreach(meter_test IN ITEMS InputChannelRoutingTests PeakAccumulatorTests StreamDiagnosticsTests DebouncedSaveTests)
+foreach(meter_test IN ITEMS InputChannelRoutingTests OutputChannelRoutingTests SecondaryOutputTransportTests PeakAccumulatorTests StreamDiagnosticsTests DebouncedSaveTests ProcessingTimingTests PluginActivationTests SampleRateConverterTests)
     add_executable(${meter_test} "tests/${meter_test}.cpp")
     target_include_directories(${meter_test} PRIVATE src)
     target_compile_features(${meter_test} PRIVATE cxx_std_20)
@@ -239,11 +329,35 @@ foreach(meter_test IN ITEMS InputChannelRoutingTests PeakAccumulatorTests Stream
     add_test(NAME ${meter_test} COMMAND ${meter_test})
 endforeach()
 
+add_executable(SampleRatePerformance EXCLUDE_FROM_ALL tests/SampleRatePerformance.cpp)
+target_include_directories(SampleRatePerformance PRIVATE src)
+target_compile_features(SampleRatePerformance PRIVATE cxx_std_20)
+target_compile_options(SampleRatePerformance PRIVATE /W4 /permissive-)
+
 add_test(NAME WasapiSessionPatchRegression
     COMMAND "${CMAKE_COMMAND}"
         "-DJUCE_SOURCE_DIR=${MIC_VST_BRIDGE_JUCE_SOURCE_DIR}"
         "-DTEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/CheckWasapiSessionPatch.cmake")
+
+add_test(NAME AsioContractPatchRegression COMMAND "${CMAKE_COMMAND}"
+    "-DJUCE_SOURCE_DIR=${MIC_VST_BRIDGE_JUCE_SOURCE_DIR}" "-DTEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/CheckAsioContractPatch.cmake")
+# Test the exact dependency method, not a second implementation of its policy.
+file(READ "${MIC_VST_BRIDGE_JUCE_SOURCE_DIR}/modules/juce_audio_devices/native/juce_ASIO_windows.cpp" asio_rate_source)
+string(REPLACE "\r\n" "\n" asio_rate_source "${asio_rate_source}")
+string(FIND "${asio_rate_source}" "    void updateSampleRates()" asio_rate_begin)
+string(FIND "${asio_rate_source}" "    StringArray getOutputChannelNames()" asio_rate_end)
+if (asio_rate_begin LESS 0 OR asio_rate_end LESS_EQUAL asio_rate_begin)
+    message(FATAL_ERROR "Pinned ASIO rate method boundaries changed")
+endif()
+math(EXPR asio_rate_length "${asio_rate_end} - ${asio_rate_begin}")
+string(SUBSTRING "${asio_rate_source}" ${asio_rate_begin} ${asio_rate_length} asio_rate_method)
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/asio-rate-regression")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/asio-rate-regression/GeneratedAsioRateMethod.h" "${asio_rate_method}")
+add_executable(AsioRateRegression tests/AsioRateRegression.cpp)
+target_include_directories(AsioRateRegression PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/asio-rate-regression")
+add_test(NAME AsioRateRegression COMMAND AsioRateRegression)
 
 add_executable(RecoveryStateTests
     tests/RecoveryStateTests.cpp
@@ -309,6 +423,7 @@ add_test(NAME ChainPresetTests COMMAND ChainPresetTests)
 juce_add_console_app(SettingsSnapshotTests PRODUCT_NAME "Settings Snapshot Tests")
 target_sources(SettingsSnapshotTests PRIVATE
     tests/SettingsSnapshotTests.cpp
+    tests/FullPresetStoreTests.cpp
 )
 target_include_directories(SettingsSnapshotTests PRIVATE src)
 target_compile_definitions(SettingsSnapshotTests PRIVATE JUCE_USE_CURL=0)

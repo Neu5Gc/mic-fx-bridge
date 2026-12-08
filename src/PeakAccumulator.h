@@ -38,6 +38,10 @@ public:
         return pending.exchange(0.0f, std::memory_order_relaxed);
     }
 
+    // Non-consuming read for a separate lifetime/last-reset peak accumulator.
+    // Such an accumulator must never be drained by the normal UI meter tick.
+    [[nodiscard]] float peek() const noexcept { return pending.load(std::memory_order_relaxed); }
+
     // Intentional history discard for stream stop/restart or a route change.
     // Ordinary silent blocks must publish(0), not reset(), to retain earlier
     // peaks in the current UI window.

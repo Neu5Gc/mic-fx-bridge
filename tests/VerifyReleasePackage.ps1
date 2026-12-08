@@ -11,7 +11,12 @@ param(
     [string] $Language,
 
     [Parameter(Mandatory)]
-    [string] $Version
+    [string] $Version,
+
+    [string] $ExpectedCorrespondingSourceArchive = '',
+
+    # Trusted build output, never a manifest supplied inside the source ZIP.
+    [string] $BuildManifestPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -164,6 +169,149 @@ function Resolve-ArchiveLink {
 function Get-ReferenceLabel {
     param([Parameter(Mandatory)] [string] $Label)
     ([regex]::Replace($Label.Trim(), '\s+', ' ')).ToLowerInvariant()
+}
+
+function Test-BuildSourcePath {
+    param([string] $Path)
+    # These files participate in compilation, dependency preparation or its tests.
+    # Release-only tools and prose can be corrected without rebuilding the EXE.
+    # Keep exceptions exact: a new runtime/build input must never be exempt by suffix.
+    if ($Path -in @('scripts/package-release.ps1', 'tests/VerifyReleasePackage.ps1',
+            'tests/VerifyReleasePackageRegression.ps1', 'assets/icons/README.md')) { return $false }
+    return ($Path -eq 'CMakeLists.txt' -or $Path -match '^(src|cmake|assets|tests)/' -or
+        $Path -in @('scripts/build.ps1', 'scripts/MsvcDependencies.ps1', 'scripts/SourceSnapshot.ps1'))
+}
+
+function Get-TrustedBuildInputs {
+    param([string] $CoreVersion, [string] $Executable)
+    $manifestFile = $BuildManifestPath
+    if ([string]::IsNullOrWhiteSpace($manifestFile)) {
+        $manifestFile = Join-Path (Split-Path -Parent (Split-Path -Parent $Executable)) 'build-manifest.json'
+    }
+    if (-not (Test-Path -LiteralPath $manifestFile -PathType Leaf)) {
+        throw 'Trusted executable build manifest is required for source provenance verification.'
+    }
+    $manifest = Get-Content -LiteralPath $manifestFile -Raw | ConvertFrom-Json
+    if ($manifest.version -cne $CoreVersion -or $manifest.configuration -cne 'Release' -or
+        $manifest.sourceCommit -notmatch '^[0-9a-f]{40}$') { throw 'Invalid trusted build manifest provenance.' }
+    $edition = @($manifest.editions | Where-Object language -eq $Language)
+    if ($edition.Count -ne 1 -or $edition[0].sha256 -cne (Get-LowerSha256 -Path $Executable)) {
+        throw 'Trusted build manifest does not match the expected executable.'
+    }
+    $inputs = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($inputFile in $manifest.sourceInputs) {
+        $path = (Get-CanonicalArchivePath -Path $inputFile.path).Path
+        if (-not (Test-BuildSourcePath $path)) { continue }
+        if (-not $inputFile.exists -or $inputFile.sha256 -notmatch '^[0-9a-f]{64}$' -or $inputs.ContainsKey($path)) {
+            throw "Invalid trusted build input: $path"
+        }
+        $inputs.Add($path, $inputFile.sha256)
+    }
+    foreach ($required in @('CMakeLists.txt', 'src/MainComponent.cpp', 'src/AudioEngine.cpp',
+            'scripts/build.ps1', 'scripts/SourceSnapshot.ps1', 'tests/MainRoutingUiTests.cpp')) {
+        if (-not $inputs.ContainsKey($required)) { throw "Trusted build input is missing: $required" }
+    }
+    return ,$inputs
+}
+
+function Assert-CorrespondingSource {
+    param(
+        [Parameter(Mandatory)] $Entry,
+        [Parameter(Mandatory)] [string] $CoreVersion
+    )
+
+    # Inspect without extracting untrusted paths. These bounds are comfortably
+    # above the application-only source tree; JUCE is the separately pinned source.
+    if ($Entry.Length -gt 64MB) { throw 'Application source ZIP exceeds the 64 MiB limit.' }
+    $bytes = [IO.MemoryStream]::new()
+    $source = $null
+    try {
+        $inputStream = $Entry.Open()
+        try {
+            $buffer = [byte[]]::new(8192)
+            while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                if ($bytes.Length + $read -gt 64MB) { throw 'Application source ZIP exceeds the 64 MiB limit.' }
+                $bytes.Write($buffer, 0, $read)
+            }
+        }
+        finally { $inputStream.Dispose() }
+        $bytes.Position = 0
+        $source = [IO.Compression.ZipArchive]::new($bytes, [IO.Compression.ZipArchiveMode]::Read, $true)
+        if ($source.Entries.Count -gt 4096) { throw 'Application source ZIP has too many entries.' }
+        $paths = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+        $directories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        [long] $totalLength = 0
+        foreach ($sourceEntry in $source.Entries) {
+            $attributes = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int] $sourceEntry.ExternalAttributes), 0)
+            $unixType = (($attributes -shr 16) -band 0xf000)
+            if (($attributes -band 0x400) -ne 0 -or $unixType -notin @(0, 0x4000, 0x8000)) {
+                throw "Application source ZIP contains a link or special entry: $($sourceEntry.FullName)"
+            }
+            $canonical = Get-CanonicalArchivePath -Path $sourceEntry.FullName
+            if ($unixType -ne 0 -and (($unixType -eq 0x4000) -ne $canonical.IsDirectory)) {
+                throw "Application source ZIP entry type disagrees with its path: $($sourceEntry.FullName)"
+            }
+            if ($canonical.Path -match '(^|/)(\.git|\.cache|\.deps|dist)(/|$)' -or
+                $canonical.Path -match '(?i)\.(exe|dll|pdb|settings|wav|mp3)$') {
+                throw "Private, dependency or generated input in application source ZIP: $($canonical.Path)"
+            }
+            $totalLength += $sourceEntry.Length
+            if ($totalLength -gt 256MB -or $sourceEntry.Length -gt 32MB) {
+                throw 'Application source ZIP exceeds the uncompressed source size limit.'
+            }
+            if ($canonical.IsDirectory) {
+                if (-not $directories.Add($canonical.Path)) { throw "Duplicate source directory: $($canonical.Path)" }
+            }
+            else {
+                if ($paths.ContainsKey($canonical.Path)) { throw "Duplicate source path: $($canonical.Path)" }
+                $paths.Add($canonical.Path, $sourceEntry)
+            }
+        }
+        foreach ($path in @($paths.Keys) + @($directories)) {
+            $segments = @($path -split '/')
+            if ($paths.ContainsKey($path) -and $directories.Contains($path)) {
+                throw "Source path is both a file and a directory: $path"
+            }
+            for ($index = 1; $index -lt $segments.Count; ++$index) {
+                $parent = $segments[0..($index - 1)] -join '/'
+                if ($paths.ContainsKey($parent)) { throw "Source file is also used as a directory: $parent" }
+            }
+        }
+        foreach ($required in @('CMakeLists.txt', 'README.md', 'README.en.md', 'LICENSE', 'SOURCE.md',
+                'licenses/GPL-3.0.txt', 'licenses/AGPL-3.0.txt', 'THIRD_PARTY_NOTICES.md',
+                'src/Main.cpp', 'src/MainComponent.cpp', 'src/AudioEngine.cpp', 'src/FullPresetStore.h',
+                'scripts/build.ps1', 'scripts/SourceSnapshot.ps1', 'cmake/PatchJuceForCxxOnly.cmake',
+                'cmake/PatchJuceWasapiSession.cmake', 'tests/MainRoutingUiTests.cpp', 'tests/FullPresetStoreTests.cpp')) {
+            if (-not $paths.ContainsKey($required)) { throw "Required application source is missing: $required" }
+        }
+        $cmakeText = Read-ZipText -Entry $paths['CMakeLists.txt']
+        $sourceVersion = [regex]::Match($cmakeText, '(?m)^project\(MicVstBridge VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES CXX\)\r?$')
+        if (-not $sourceVersion.Success -or $sourceVersion.Groups[1].Value -cne $CoreVersion) {
+            throw 'Application source version does not match the binary release version.'
+        }
+        if (-not $cmakeText.Contains('f8f8864172464b9adf9eba6101e1f784838d1597')) {
+            throw 'Application source is missing the reviewed JUCE dependency pin.'
+        }
+        if ([version] $CoreVersion -ge [version] '0.6.8') {
+            $buildInputs = Get-TrustedBuildInputs -CoreVersion $CoreVersion -Executable $resolvedExecutable
+            foreach ($path in $buildInputs.Keys) {
+                if (-not $paths.ContainsKey($path)) { throw "Built application source is missing: $path" }
+                if ((Get-EntrySha256 -Entry $paths[$path]) -cne $buildInputs[$path]) {
+                    throw "Application source differs from executable build input: $path"
+                }
+            }
+            foreach ($path in $paths.Keys) {
+                if ((Test-BuildSourcePath $path) -and -not $buildInputs.ContainsKey($path)) {
+                    throw "Application source contains an unrecorded build input: $path"
+                }
+            }
+            Write-Host "Verified $($buildInputs.Count) source inputs against executable build manifest."
+        }
+    }
+    finally {
+        if ($null -ne $source) { $source.Dispose() }
+        $bytes.Dispose()
+    }
 }
 
 function Assert-MarkdownTarget {
@@ -369,6 +517,15 @@ try {
         'THIRD_PARTY_LICENSES/LUNASVG-LICENSE.txt',
         'THIRD_PARTY_LICENSES/PLUTOVG-LICENSE.txt'
     )
+    if ([version] $coreVersionMatch.Groups[1].Value -ge [version] '0.4.6') {
+        $requiredPaths += 'THIRD_PARTY_LICENSES/ASIO-SDK-LICENSE.txt'
+    }
+    if ([version] $coreVersionMatch.Groups[1].Value -ge [version] '0.4.11') {
+        $requiredPaths += @('SOURCE.md', 'licenses/GPL-3.0.txt', 'licenses/AGPL-3.0.txt')
+    }
+    if ([version] $coreVersionMatch.Groups[1].Value -ge [version] '0.6.8') {
+        $requiredPaths += 'source/application-source.zip'
+    }
     foreach ($requiredPath in $requiredPaths) {
         if (-not $entriesByPath.ContainsKey($requiredPath)) {
             throw "Required package file is missing: $requiredPath"
@@ -379,6 +536,17 @@ try {
     $packagedExecutableHash = Get-EntrySha256 -Entry $entriesByPath['Mic FX Bridge.exe']
     if ($packagedExecutableHash -cne $expectedExecutableHash) {
         throw 'Packaged executable does not match the executable from this build.'
+    }
+    if ($entriesByPath.ContainsKey('source/application-source.zip')) {
+        $sourceEntry = $entriesByPath['source/application-source.zip']
+        Assert-CorrespondingSource -Entry $sourceEntry -CoreVersion $coreVersionMatch.Groups[1].Value
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedCorrespondingSourceArchive) -and
+            (Get-EntrySha256 -Entry $sourceEntry) -cne (Get-LowerSha256 -Path $ExpectedCorrespondingSourceArchive)) {
+            throw 'Packaged application source ZIP does not match the reviewed source archive.'
+        }
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($ExpectedCorrespondingSourceArchive)) {
+        throw 'Expected application source ZIP is missing from the package.'
     }
 
     $manifestText = Read-ZipText -Entry $entriesByPath['SHA256SUMS.txt']
@@ -431,7 +599,14 @@ try {
         throw "Package README has $packageHeadingCount sections; expected eight including persistence guidance, after removing source-only sections."
     }
 
-    $persistenceFragments = if ($usesFullSettings) {
+    $persistenceFragments = if ([version] $coreVersionMatch.Groups[1].Value -ge [version] '0.6.7') {
+        @('Save preset', 'Preset actions', 'New preset', 'Save As', 'Rename', 'Delete',
+            'Yes', 'No', 'Cancel', 'MicVstBridge.settings', 'five seconds', 'close the app first')
+    }
+    elseif ([version] $coreVersionMatch.Groups[1].Value -ge [version] '0.6.0') {
+        @('Save preset', 'Update preset', 'MicVstBridge.settings', 'five seconds', 'close the app first')
+    }
+    elseif ($usesFullSettings) {
         @('Save settings', 'Load settings', 'MicVstBridge.settings', 'five seconds')
     }
     else {

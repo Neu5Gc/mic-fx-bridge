@@ -1,4 +1,5 @@
 #include "SettingsDiskStore.h"
+#include "AudioPreferences.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -67,11 +68,21 @@ void setRack(juce::PropertiesFile& settings, int count, const juce::String& gene
     settings.setValue("pluginRackCount", count);
     settings.setValue("generation", generation);
     settings.setValue("inputDevice", juce::String(u8"테스트 마이크"));
+    settings.setValue("outputChannelSelection", 259);
+    settings.setValue("secondaryOutputEnabled", true);
+    settings.setValue("mainOutputEnabled", false);
+    settings.setValue("secondaryOutputBackend", "wasapi-low-latency");
+    settings.setValue("secondaryOutputDevice", "Test virtual cable");
+    settings.setValue("secondaryOutputChannelSelection", 257);
+    settings.setValue("secondaryOutputBufferSize", 128);
+    settings.setValue("secondaryOutputFifoMs", 25);
     for (int index = 0; index < count; ++index)
     {
         const auto prefix = "pluginSlot" + juce::String(index);
         settings.setValue(prefix + "Path", "test-only-plugin-" + juce::String(index) + ".vst3");
         settings.setValue(prefix + "State", "test-only-state-" + generation);
+        settings.setValue(prefix + "Active", index == 0);
+        settings.setValue(prefix + "Bypassed", index == 1);
     }
 }
 
@@ -98,6 +109,20 @@ void testPreviousSnapshotAndNoop(const juce::File& root)
     TestSettings reloaded(file);
     require(reloaded.properties.isValidFile(), "Written settings must reload as valid XML");
     require(reloaded.properties.getValue("generation") == "second", "Current generation did not persist");
+    mic_daw::AudioPreferences startupAudio;
+    require(mic_daw::decodeAudioPreferences(reloaded.properties.getAllProperties(), startupAudio)
+        && startupAudio.outputChannelSelection == 259,
+        "Canonical startup decoding restores the exact selected output pair");
+    require(startupAudio.secondaryOutputEnabled && startupAudio.secondaryOutputDevice == "Test virtual cable"
+        && startupAudio.secondaryOutputBackend == "wasapi-low-latency" && startupAudio.secondaryOutputChannelSelection == 257
+        && startupAudio.secondaryOutputBufferSize == 128 && startupAudio.secondaryOutputFifoMs == 25,
+        "Canonical disk save/reload restores all second-output preferences");
+    require(!startupAudio.mainOutputEnabled && startupAudio.secondaryOutputEnabled,
+        "Canonical reload preserves main Off and second On independently");
+    require(reloaded.properties.getBoolValue("pluginSlot0Active", false)
+        && !reloaded.properties.getBoolValue("pluginSlot1Active", true)
+        && reloaded.properties.getBoolValue("pluginSlot1Bypassed", false),
+        "Independent active and bypass flags survive canonical disk roundtrip");
     require(reloaded.properties.getValue("inputDevice") == juce::String(u8"테스트 마이크"),
             "Korean settings values must survive disk roundtrip");
     require(juce::parseXML(reloaded.properties.getValue("pluginLibrary")) != nullptr,
@@ -467,6 +492,35 @@ void testRetiredStartupMigration(const juce::File& root)
     }
 }
 
+void testStartupAudioPreferences(const juce::File& root)
+{
+    const auto file = newCase(root, "audio-preferences");
+    TestSettings writer(file);
+    setRack(writer.properties, 0, "audio");
+    writer.properties.setValue("inputBackend", "asio");
+    writer.properties.setValue("outputBackend", "wasapi-low-latency");
+    writer.properties.setValue("inputBufferSize", 128);
+    writer.properties.setValue("outputBufferSize", 480);
+    writer.properties.setValue("fifoTargetMs", 15);
+    require(mic_daw::saveSettingsWithBackup(writer.properties).wasOk(), "Save audio startup fixture");
+    {
+        TestSettings loaded(file);
+        int expected = -1;
+        require(mic_daw::validateStartupSettings(loaded.properties, 8, expected).wasOk(),
+                "Valid audio preferences survive startup");
+    }
+    writer.properties.setValue("fifoTargetMs", "bad");
+    require(writer.properties.save(), "Seed corrupt preference fixture without the app save gate");
+    const auto original = contentsOf(file);
+    {
+        TestSettings loaded(file);
+        int expected = -1;
+        require(mic_daw::validateStartupSettings(loaded.properties, 8, expected).failed(),
+                "Malformed audio preferences block startup restore and autosave");
+        require(contentsOf(file) == original, "Failed startup validation keeps original bytes");
+    }
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -484,6 +538,7 @@ int main(int argc, char* argv[])
         std::cout << "Test artifacts: " << root.getFullPathName().toStdString() << '\n';
 
         testPreviousSnapshotAndNoop(root);
+        testStartupAudioPreferences(root);
         testRetiredStartupMigration(root);
         testMalformedPreviousPreservesBackup(root);
         testBackupFailureLeavesMainUntouched(root);

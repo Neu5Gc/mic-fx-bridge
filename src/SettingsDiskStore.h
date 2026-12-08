@@ -4,6 +4,8 @@
 
 #include "UiText.h"
 #include "LegacySettings.h"
+#include "AudioPreferences.h"
+#include "SettingsSnapshot.h"
 
 #include <limits>
 
@@ -78,7 +80,7 @@ inline const juce::XmlElement* findProperty(const juce::XmlElement& document,
 
 inline bool hasMaterialUserState(const juce::XmlElement& document)
 {
-    if (hasNonemptyRack(document))
+    if (findProperty(document, "routingGraph") != nullptr || hasNonemptyRack(document))
         return true;
     // Old fields are opaque retired data. Preserve exact bytes before migration,
     // including incomplete/malformed profiles, without validating removed DSP.
@@ -209,7 +211,19 @@ inline std::unique_ptr<juce::XmlElement> makePropertiesXml(juce::PropertiesFile&
     }
 
 
-    if (diskProperties.containsKey("pluginRackCount"))
+    AudioPreferences audioPreferences;
+    if (!decodeAudioPreferences(diskProperties, audioPreferences))
+        return juce::Result::fail(uiText("The saved audio backend or buffer preferences are invalid. "
+                                        "Existing settings will not be overwritten."));
+
+    if (diskProperties.containsKey("routingGraph"))
+    {
+        DecodedSettingsSnapshot decoded;
+        const auto checked = SettingsSnapshotCodec::decode(SettingsSnapshot { diskProperties }, decoded);
+        if (checked.failed()) return checked;
+        for (const auto& chain : decoded.graph.chains) expectedSlotCount += static_cast<int>(chain.preset.slots.size());
+    }
+    else if (diskProperties.containsKey("pluginRackCount"))
     {
         const auto count = diskProperties.getValue("pluginRackCount", {}).trim();
         if (count.isEmpty() || !count.containsOnly("0123456789"))
@@ -377,12 +391,6 @@ template <typename Capture>
             uiText(u8"시작 설정 XML이 올바르지 않아 기존 시작 백업을 유지했습니다: ",
                    "The startup settings XML is invalid, so the existing startup backup was kept: ")
             + path);
-
-    juce::StringPairArray diskProperties(false);
-    for (auto* entry : document->getChildWithTagNameIterator("VALUE"))
-        diskProperties.set(entry->getStringAttribute("name"),
-                           settings_disk_detail::storedPropertyValue(*entry));
-
 
     if (settings_disk_detail::hasMaterialUserState(*document))
     {
