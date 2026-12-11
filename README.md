@@ -4,7 +4,7 @@
 
 Apply VST3 effects to your microphone on Windows and send the result to Discord, OBS or your headphones.
 
-![Mic FX Bridge 0.6.20 with example routing and no devices selected](release/assets/mic-fx-bridge-0.6.20-dark.png)
+![Mic FX Bridge 0.6.20 running the dialogue preset with MOTU ASIO input, a VB-CABLE output and six VST3 effects](release/assets/mic-fx-bridge-0.6.20-live.png)
 
 Save your mic and FX settings as presets for conversation, streaming or singing. Select a preset to switch the whole setup at once. Up to three outputs can share an FX chain or use separate chains for monitoring, recording and streaming. For example, monitor through a low-latency chain on headphones and send a limited signal to the stream.
 
