@@ -63,6 +63,61 @@ mic_daw::SettingsSnapshot settings()
     return snapshot;
 }
 
+void testAdaptivePresetComparison()
+{
+    const auto make = [](int level, bool adaptive = true, int threshold = -8)
+    {
+        auto snapshot = settings();
+        snapshot.properties.set("pluginSlot0Identifier", "VST3-RX 11 Voice De-noise-synthetic");
+        auto profile = juce::String("{\"DenoiserZL\" : {\n");
+        const auto add = [&](juce::String name, juce::String type, juce::String value)
+        {
+            profile += "\"" + name + "\" : {\n                        \"Type\" : \"" + type
+                + "\",\n                        \"Value\" : " + value + "\n},\n";
+        };
+        add("Enable Adaptive Learning", "Bool", adaptive ? "true" : "false");
+        add("Enable Learning", "Bool", "false");
+        add("Threshold Db", "Float", juce::String(threshold));
+        for (int i = 0; i < 6; ++i)
+            add("Threshold Slider " + juce::String(i), "Float", juce::String(level - i));
+        profile = profile.dropLastCharacters(2) + "}}\n";
+        juce::MemoryOutputStream packed;
+        {
+            juce::GZIPCompressorOutputStream deflater(packed);
+            deflater.write(profile.toRawUTF8(), profile.getNumBytesAsUTF8());
+        }
+        juce::MemoryOutputStream component;
+        component.writeInt(0x43becb);
+        component.writeInt(2);
+        component.writeInt(static_cast<int>(packed.getDataSize()) + 4);
+        component.writeInt(static_cast<int>(profile.getNumBytesAsUTF8()));
+        component.write(packed.getData(), packed.getDataSize());
+        const auto xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?> <VST3PluginState><IComponent>"
+            + component.getMemoryBlock().toBase64Encoding()
+            + "</IComponent><IEditController>0.</IEditController></VST3PluginState>";
+        juce::MemoryOutputStream wrapper;
+        wrapper.writeInt(0x21324356);
+        wrapper.writeInt(static_cast<int>(xml.getNumBytesAsUTF8()));
+        wrapper.writeString(xml);
+        snapshot.properties.set("pluginSlot0State", wrapper.getMemoryBlock().toBase64Encoding());
+        return snapshot;
+    };
+    const auto same = mic_daw::SettingsSnapshotCodec::sameNamedContents;
+    auto saved = make(-85), current = make(-90);
+    const auto original = current.properties["pluginSlot0State"];
+    require(same(current, saved), "Automatic threshold updates alone are clean after restart");
+    require(current.properties["pluginSlot0State"] == original, "Comparison preserves real FX state");
+    require(!same(make(-90, false), make(-85, false)), "Manual thresholds are edits");
+    require(!same(make(-90, true, -6), saved), "Explicit threshold changes still prompt");
+    require(!same(make(-90, false), saved), "Changing adaptive mode still prompts");
+    current.properties.set("pluginSlot0Bypassed", "1");
+    require(!same(current, saved), "Bypass change alongside learning still prompts");
+    current.properties.set("pluginSlot0Bypassed", "0");
+    current.properties.set("pluginSlot0Identifier", "other");
+    saved.properties.set("pluginSlot0Identifier", "other");
+    require(!same(current, saved), "Unknown plugins keep exact comparison");
+}
+
 void testRoundtrip(Fixture& fixture)
 {
     const auto source = settings();
@@ -422,6 +477,7 @@ int main()
     try
     {
         testFullPresetStore();
+        testAdaptivePresetComparison();
         Fixture fixture;
         testRoundtrip(fixture);
         testDspRatePreferences();

@@ -4,6 +4,8 @@
 #include "LegacySettings.h"
 #include "AudioPreferences.h"
 #include "RoutingGraph.h"
+#include <charconv>
+#include <cmath>
 
 namespace mic_daw
 {
@@ -43,10 +45,23 @@ public:
             || a.graph.routes != b.graph.routes || a.graph.chains.size() != b.graph.chains.size()) return false;
         for (std::size_t i = 0; i < a.graph.chains.size(); ++i)
         {
-            const auto& left = a.graph.chains[i];
+            auto& left = a.graph.chains[i];
             const auto& right = b.graph.chains[i];
-            if (left.id != right.id || left.name != right.name || !ChainPresetCodec::equal(left.preset, right.preset))
+            if (left.id != right.id || left.name != right.name || left.preset.slots.size() != right.preset.slots.size())
                 return false;
+            // Only adjust the decoded comparison copy. All stored FX bytes and
+            // the exact equality used by imports and saves stay untouched.
+            for (std::size_t j = 0; j < left.preset.slots.size(); ++j)
+            {
+                auto& x = left.preset.slots[j];
+                const auto& y = right.preset.slots[j];
+                if (x.stateBase64 == y.stateBase64 || x.identifier != y.identifier
+                    || !x.identifier.startsWith("VST3-RX 11 Voice De-noise-")) continue;
+                const auto reference = adaptiveProfileKey(y.stateBase64);
+                if (!reference.empty() && reference == adaptiveProfileKey(x.stateBase64))
+                    x.stateBase64 = y.stateBase64;
+            }
+            if (!ChainPresetCodec::equal(left.preset, right.preset)) return false;
         }
         return true;
     }
@@ -270,6 +285,67 @@ public:
     }
 
 private:
+    // RX 11 serialises its six continuously learned noise levels even with
+    // the editor closed. Recognise only the observed adaptive layout. Unknown
+    // formats fall back to byte comparison. No plugin calls or audio-thread work.
+    static std::string adaptiveProfileKey(const juce::String& state)
+    {
+        constexpr int limit = 32768;
+        juce::MemoryBlock blob;
+        const auto unpack = [&](const juce::String& text)
+        {
+            const auto size = text.upToFirstOccurrenceOf(".", false, false);
+            if (size.length() > 5 || !size.containsOnly("0123456789")
+                || !juce::isPositiveAndBelow(size.getIntValue(), limit)) return false;
+            blob.reset();
+            return blob.fromBase64Encoding(text) && blob.toBase64Encoding() == text;
+        };
+        if (state.length() > limit || !unpack(state) || blob.getSize() < 9) return {};
+        const auto* data = static_cast<const char*>(blob.getData());
+        const int xmlBytes = static_cast<int>(blob.getSize()) - 9;
+        if (std::memcmp(data, "VC2!", 4) != 0 || juce::ByteOrder::littleEndianInt(data + 4) != static_cast<unsigned>(xmlBytes)
+            || data[8 + xmlBytes] != 0 || !std::all_of(data + 8, data + 8 + xmlBytes,
+                [](char ch) { return ch >= ' ' && ch <= '~'; })) return {};
+        const auto xml = juce::String::fromUTF8(data + 8, xmlBytes);
+        const juce::String prefix = "<?xml version=\"1.0\" encoding=\"UTF-8\"?> <VST3PluginState><IComponent>";
+        const juce::String suffix = "</IComponent><IEditController>0.</IEditController></VST3PluginState>";
+        if (!xml.startsWith(prefix) || !xml.endsWith(suffix)
+            || !unpack(xml.substring(prefix.length(), xml.length() - suffix.length())) || blob.getSize() <= 16) return {};
+        juce::MemoryInputStream component(blob, false);
+        if (component.readInt() != 0x43becb || component.readInt() != 2
+            || component.readInt() != static_cast<int>(blob.getSize()) - 12) return {};
+        const int length = component.readInt();
+        if (length < 1 || length > limit) return {};
+        juce::GZIPDecompressorInputStream stream(component);
+        std::string key(static_cast<std::size_t>(length) + 1, '\0');
+        if (stream.read(key.data(), length + 1) != length) return {};
+        key.resize(static_cast<std::size_t>(length));
+
+        // Keep the manual threshold, mode, amount and every other byte exact.
+        const std::string indent = "\n                        ";
+        const auto field = [&](const std::string& name, const std::string& type)
+        {
+            return "\"" + name + "\" : {" + indent + "\"Type\" : \"" + type + "\"," + indent + "\"Value\" : ";
+        };
+        auto pos = key.find("\"DenoiserZL\" : {");
+        pos = key.find(field("Enable Adaptive Learning", "Bool") + "true\n", pos);
+        pos = key.find(field("Enable Learning", "Bool") + "false\n", pos);
+        for (int i = 0; i < 6; ++i)
+        {
+            const auto slider = field("Threshold Slider " + std::to_string(i), "Float");
+            pos = key.find(slider, pos);
+            if (pos == std::string::npos) return {};
+            pos += slider.size();
+            const auto end = key.find('\n', pos);
+            if (end == std::string::npos) return {};
+            double level = 0;
+            const auto parsed = std::from_chars(key.data() + pos, key.data() + end, level);
+            if (parsed.ec != std::errc{} || parsed.ptr != key.data() + end || !std::isfinite(level)) return {};
+            key.erase(pos, end - pos);
+        }
+        return key;
+    }
+
     static void stripGlobalSettings(juce::StringPairArray& values)
     {
         for (const auto* key : { "uiTheme", "dspSampleRate", "bridgeEnabled", "autoRecover", "selectedPresetName", "presetModified" })

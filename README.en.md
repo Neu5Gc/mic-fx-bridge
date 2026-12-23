@@ -33,7 +33,7 @@ while keeping only the current settings autosave.
 Switching away from a modified named preset also asks **Yes / No / Cancel**.
 Yes saves it before switching; No keeps its saved version and backs up the current
 state; Cancel stays on the current preset. Save failures or newer changes during
-saving also keep the current preset. Clean presets switch directly. On a switch, Yes saves the source preset and applies the selected destination. The host checks actual routing and FX settings before prompting.
+saving also keep the current preset. Clean presets switch directly. On a switch, Yes saves the source preset and applies the selected destination. The host checks actual routing and FX settings before prompting. With RX 11 Voice De-noise in adaptive mode, changes to the six learned noise levels alone do not trigger a save prompt.
 New preset uses the same save question before clearing FX. Reselecting the current
 modified preset with No restores its saved state; Yes saves the latest state first.
 
@@ -160,14 +160,18 @@ Version 0.6.0 accepts older four-output settings only when Output 4 has no devic
 
 This executable is unsigned; Windows may show a SmartScreen warning. **The [GitHub Releases page](https://github.com/Neu5Gc/mic-fx-bridge/releases) is the only official distribution channel.** Other sites and reuploads are unofficial. If downloaded elsewhere, compare the file's SHA256 with the checksum on that official release before running it. Obtain the reference checksum from GitHub, not from the other download site. Do not run a file whose hash differs.
 
-The program is distributed as one Windows ZIP, with one published SHA256 for that ZIP. In PowerShell, run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\Mic-FX-Bridge-0.6.20-beta.1-windows-x64-en.zip'` and compare all 64 characters with the official ZIP checksum. A match verifies identical bytes, not a security audit. Third-party plugins run inside the app and can crash it. Device/driver/plugin compatibility varies.
+The program is distributed as one Windows ZIP, with one published SHA256 for that ZIP. In PowerShell, run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\Mic-FX-Bridge-0.6.21-beta.1-windows-x64-en.zip'` and compare all 64 characters with the official ZIP checksum. A match verifies identical bytes, not a security audit. Third-party plugins run inside the app and can crash it. Device/driver/plugin compatibility varies.
 
 [Report a problem](https://github.com/Neu5Gc/mic-fx-bridge/issues) with the app/plugin versions and steps to reproduce. Do not attach private recordings or unredacted settings.
 
 ## Licence and privacy
 
-No account, telemetry or cloud upload. Original material uses the [MIT License](LICENSE). The combined application from 0.4.11 onward is distributed under AGPLv3, with ASIO under GPLv3. Corresponding source, pinned dependencies and build instructions are available through [SOURCE.md](SOURCE.md). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [PRIVACY.en.md](PRIVACY.en.md) and [SECURITY.md](SECURITY.md).
+You may reuse the project's own code and artwork under the [MIT License](LICENSE) without publishing your changes. Keep the Mic FX Bridge copyright and permission notices in all copies or substantial portions.
+
+From 0.4.11 onward, the combined application uses AGPLv3, with ASIO under GPLv3. Distributing a modified build under these terms requires making the corresponding source available to recipients. See [SOURCE.md](SOURCE.md) for attribution examples, dependency versions and build instructions.
+
+No account, telemetry or cloud upload. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [PRIVACY.en.md](PRIVACY.en.md) and [SECURITY.md](SECURITY.md).
 
 ## Build from source
 
-Install Git, CMake 3.22+ and Visual Studio 2022 Build Tools with Desktop development with C++ and a Windows SDK. Use the corresponding source archive described in SOURCE.md or clone the official repository for a published version. Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -Configuration Release` on a clean committed checkout. CMake fetches pinned JUCE 9.0.0 and applies the checked-in compatibility patches. The script performs a clean build and all automated tests, then writes `dist/0.6.20/en/Mic FX Bridge.exe`. This section is excluded from binary packages.
+Install Git, CMake 3.22+ and Visual Studio 2022 Build Tools with Desktop development with C++ and a Windows SDK. Use the corresponding source archive described in SOURCE.md or clone the official repository for a published version. Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1 -Configuration Release` on a clean committed checkout. CMake fetches pinned JUCE 9.0.0 and applies the checked-in compatibility patches. The script performs a clean build and all automated tests, then writes `dist/0.6.21/en/Mic FX Bridge.exe`. This section is excluded from binary packages.

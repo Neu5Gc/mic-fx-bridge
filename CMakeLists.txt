@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 cmake_policy(SET CMP0091 NEW)
-project(MicVstBridge VERSION 0.6.20 LANGUAGES CXX)
+project(MicVstBridge VERSION 0.6.21 LANGUAGES CXX)
 
 if (NOT WIN32 OR NOT MSVC)
     message(FATAL_ERROR "Mic FX Bridge currently supports Windows with MSVC only")

@@ -1,6 +1,6 @@
 # Mic FX Bridge
 
-<!-- Mic FX Bridge release guide: 0.6.20 -->
+<!-- Mic FX Bridge release guide: 0.6.21 -->
 
 Apply VST3 effects to your microphone on Windows and send the result to Discord, OBS or your headphones.
 
@@ -9,6 +9,10 @@ Apply VST3 effects to your microphone on Windows and send the result to Discord,
 Save your mic and FX settings as presets for conversation, streaming or singing. Select a preset to switch the whole setup at once. Up to three outputs can share an FX chain or use separate chains for monitoring, recording and streaming. For example, monitor through a low-latency chain on headphones and send a limited signal to the stream.
 
 Choose the connection type for each output. You can monitor through your interface over ASIO and send audio to a virtual cable over WASAPI. On WASAPI, select a buffer size supported by the device. Each independent output also has an adjustable internal buffer to absorb timing differences between devices. ASIO input and output on the same driver share its buffer, set in the driver panel.
+
+### Presets in 0.6.21
+
+RX 11 Voice De-noise learns from the audio it processes. Its six adaptive levels can change without an edit. Those changes alone no longer trigger a save prompt on the first preset switch after startup.
 
 ### Quick start
 
@@ -21,6 +25,8 @@ Current settings autosave after five seconds without edits. Use **Save preset** 
 **GitHub Releases is the only official download channel.** If you got the ZIP elsewhere, compare its full SHA256 with the value on the official release before running it. [User guide](README.en.md) · [Source and licences](SOURCE.md)
 
 ### 한국어
+
+0.6.21에서는 RX 11 Voice De-noise의 자동 학습값만 달라졌을 때 앱을 다시 열고 처음 프리셋을 바꿔도 저장을 묻지 않습니다.
 
 Windows에서 마이크에 VST3 효과를 걸어 디스코드·OBS로 보내거나 내 헤드폰으로 들을 수 있습니다. 프로그램 화면은 영어입니다.
 
@@ -35,3 +41,9 @@ Windows에서 마이크에 VST3 효과를 걸어 디스코드·OBS로 보내거�
 현재 설정은 마지막 변경 5초 후 자동 저장됩니다. **Save preset**으로 세팅에 이름을 붙여 저장하고 **Preset actions**에서 관리할 수 있습니다.
 
 **이 저장소의 GitHub Releases가 유일한 공식 배포처입니다.** 다른 곳에서 받은 ZIP은 실행 전에 SHA256 전체 64자리가 공식 릴리스의 값과 일치하는지 확인하세요.
+
+### Code and credits · 코드와 크레딧
+
+Original code and artwork © 2026 Neu5Gc (Mic FX Bridge). Keep the [MIT notices](LICENSE) when reusing all or a substantial part. You can keep changes to that material private. The [combined application](SOURCE.md) uses AGPLv3 with GPLv3 ASIO components.
+
+자체 코드와 그림은 MIT 조건에 따라 고지를 유지하면 수정 소스를 공개하지 않고도 재사용할 수 있습니다. 통합 프로그램 재배포 시에는 [소스 제공 조건](SOURCE.md)도 적용됩니다.
